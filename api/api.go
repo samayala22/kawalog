@@ -24,7 +24,7 @@ type Grid struct {
 	Sha256 string `json:"sha256" pattern:"^[0-9a-f]{64}$" doc:"SHA-256 of the file"`
 	Bytes  int64  `json:"bytes" minimum:"1" maximum:"1099511627776" doc:"size of the file"`
 	Nnodes int64  `json:"nnodes" minimum:"0" doc:"number of nodes"`
-	Ntets  int64  `json:"ntets" minimum:"0" doc:"number of tetrahedra"`
+	Ncells int64  `json:"ncells" minimum:"0" doc:"number of volume cells"`
 }
 
 // GridDownload is a grid and the pieces of its file.
@@ -48,7 +48,8 @@ type RunRow struct {
 	Commit     string         `json:"commit" pattern:"^[0-9a-f]{40}$" doc:"commit of the solver"`
 	Patched    bool           `json:"patched" doc:"the source differed from the commit: build.patch is among the files"`
 	Input      map[string]any `json:"input,omitempty" required:"true" doc:"entire input.toml"`
-	Gpu        string         `json:"gpu" doc:"name of the GPU"`
+	Metrics    map[string]any `json:"metrics,omitempty" doc:"final scalar metrics of the solver"`
+	System     string         `json:"system" doc:"hardware that ran the solver"`
 	Status     string         `json:"status" enum:"converged,max_iterations,stopped" doc:"how the run ended"`
 	StartedAt  time.Time      `json:"started_at" doc:"start of the run"`
 	FinishedAt time.Time      `json:"finished_at" doc:"end of the run"`

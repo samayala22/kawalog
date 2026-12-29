@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klauspost/compress/zstd"
 
@@ -34,6 +35,7 @@ type piece struct {
 	bytes  int64  // size in the local file
 	url    string // signed URL
 	md5    string // MD5 of the compressed piece in S4; empty for a piece to upload
+	resume bool   // the .part file was there already: check before fetching
 }
 
 // worker is what a goroutine of the pool keeps from one piece to the next.
@@ -172,8 +174,14 @@ func runWorker(ctx context.Context, stop context.CancelCauseFunc, group *sync.Wa
 	}
 }
 
-// transfer runs forAll and prints the progress, then the rate.
-func transfer(verb string, pieces []piece, workers int, work func(context.Context, *worker, piece) error) error {
+// isTerminal tells whether f is attached to a terminal.
+func isTerminal(f *os.File) bool {
+	info, err := f.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
+// transfer runs forAll and prints the progress, then the rate. Periodic progress is shown only on a terminal.
+func transfer(verb string, pieces []piece, t Transfer, work func(context.Context, *worker, piece) error) error {
 	total := int64(0)
 	for _, p := range pieces {
 		total += p.bytes
@@ -181,14 +189,21 @@ func transfer(verb string, pieces []piece, workers int, work func(context.Contex
 	moved.Store(0)
 	done.Store(0)
 	start := time.Now()
-	finished := make(chan struct{})
-	go printProgress(total, start, finished)
-	err := forAll(pieces, workers, work)
-	close(finished)
+	var finished chan struct{}
+	if !t.Quiet && isTerminal(os.Stderr) {
+		finished = make(chan struct{})
+		go printProgress(total, start, finished)
+	}
+	err := forAll(pieces, t.Workers, work)
+	if finished != nil {
+		close(finished)
+	}
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "%s of files: %s %s\n", size(total), verb, rate(moved.Load(), start))
+	if !t.Quiet {
+		fmt.Fprintf(os.Stderr, "%s of files: %s %s\n", size(total), verb, rate(moved.Load(), start))
+	}
 	return nil
 }
 
@@ -361,9 +376,11 @@ func tryUpload(ctx context.Context, w *worker, p piece, try int) error {
 
 // downloadPiece fetches a piece, unless the local file has it from an interrupted download.
 func downloadPiece(ctx context.Context, w *worker, p piece) error {
-	same, err := w.samePiece(p)
-	if err != nil || same {
-		return err
+	if p.resume {
+		same, err := w.samePiece(p)
+		if err != nil || same {
+			return err
+		}
 	}
 	return retry(ctx, w, p, tryDownload)
 }
@@ -498,17 +515,17 @@ func statusError(a *http.Response) error {
 }
 
 // upload sends the files of the plans. paths are the local files, in the same order.
-func upload(paths []string, plans []api.UploadPlan, workers int) error {
+func upload(paths []string, plans []api.UploadPlan, t Transfer) error {
 	var pieces []piece
 	for i, plan := range plans {
 		pieces = append(pieces, uploadPieces(paths[i], plan)...)
 	}
-	return transfer("sent", pieces, workers, uploadPiece)
+	return transfer("sent", pieces, t, uploadPiece)
 }
 
 // download writes files next to their final place, with .part added, until finish renames them. paths are the final
 // local files, in the same order. A file that is already there is kept if it is the same, and is an error otherwise.
-func download(paths []string, downloads []api.Download, workers int) error {
+func download(paths []string, downloads []api.Download, t Transfer) error {
 	var missing, present []piece
 	for i, d := range downloads {
 		pieces := downloadPieces(paths[i], d)
@@ -520,20 +537,23 @@ func download(paths []string, downloads []api.Download, workers int) error {
 			present = append(present, pieces...)
 			continue
 		}
-		err = makePartFile(paths[i]+".part", d.Bytes)
+		part := paths[i] + ".part"
+		resuming := exists(part)
+		err = makePartFile(part, d.Bytes)
 		if err != nil {
 			return err
 		}
 		for k := range pieces {
-			pieces[k].path += ".part"
+			pieces[k].path = part
+			pieces[k].resume = resuming
 		}
 		missing = append(missing, pieces...)
 	}
-	err := forAll(present, workers, comparePiece)
+	err := forAll(present, t.Workers, comparePiece)
 	if err != nil {
 		return err
 	}
-	return transfer("received", missing, workers, downloadPiece)
+	return transfer("received", missing, t, downloadPiece)
 }
 
 // finish gives the downloaded files their final names.
@@ -545,6 +565,60 @@ func finish(paths []string) error {
 		}
 	}
 	return nil
+}
+
+// cat downloads the pieces of a text file in order, verifies they are plain text, and writes them to out.
+func cat(d api.Download, out io.Writer) error {
+	pieces := downloadPieces("", d)
+	client := newTransferClient(1)
+	defer client.CloseIdleConnections()
+	w, err := newWorker(client)
+	if err != nil {
+		return err
+	}
+	defer w.decoder.Close()
+	var carry []byte
+	for i, p := range pieces {
+		err = retry(context.Background(), w, p, tryCat)
+		if err != nil {
+			return fmt.Errorf("%s: %w", p.name, err)
+		}
+		carry, err = checkText(w.compressed.Bytes(), carry, i == len(pieces)-1)
+		if err != nil {
+			return fmt.Errorf("%s: %w", d.Path, err)
+		}
+		_, err = out.Write(w.compressed.Bytes())
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func tryCat(ctx context.Context, w *worker, p piece, _ int) error {
+	w.compressed.Reset()
+	return fetch(ctx, w, p, &w.compressed)
+}
+
+// checkText refuses binary data: NUL bytes, non-text control characters, and invalid UTF-8.
+func checkText(b, carry []byte, last bool) ([]byte, error) {
+	if len(carry) > 0 {
+		b = append(append([]byte(nil), carry...), b...)
+	}
+	for len(b) > 0 {
+		r, n := utf8.DecodeRune(b)
+		if r == utf8.RuneError && n == 1 {
+			if !last && len(b) < utf8.UTFMax && !utf8.FullRune(b) {
+				return append([]byte(nil), b...), nil // split across a piece boundary
+			}
+			return nil, fmt.Errorf("not a text file")
+		}
+		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r' && r != '\f') || r == 0x7f {
+			return nil, fmt.Errorf("not a text file")
+		}
+		b = b[n:]
+	}
+	return nil, nil
 }
 
 // makePartFile creates the file with its final size, or keeps the pieces of an interrupted download.

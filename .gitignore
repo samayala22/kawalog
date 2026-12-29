@@ -1,4 +1,4 @@
 build/
 *.env
 *.exe
-*.md
+PLAN.md

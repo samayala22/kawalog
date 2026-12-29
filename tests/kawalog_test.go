@@ -17,7 +17,8 @@ import (
 )
 
 const metadata = `{"status": "converged", "started_at": "2026-12-27T14:02:11Z", "finished_at": "2026-12-27T15:02:11Z",
-"commit": "b83aea9736797233e59556f5396d750db95a6c95", "patched": false, "gpu": "RTX 4090"}`
+"commit": "b83aea9736797233e59556f5396d750db95a6c95", "patched": false, "system": "RTX 4090",
+"metrics": {"iterations": 120, "cx": 0.015}}`
 
 const flowFile = "[code_run_control]\nflow_file = \"../case/a_000100.flow\"\n"
 
@@ -33,7 +34,7 @@ func (c *client) pushGrid(name string) string {
 	b.Write(make([]byte, 4*24+4*16+16))
 	c.write("grids/"+name, b.String())
 	g := output[api.Grid](c, "grid", "push", "grids/"+name, "--json")
-	if g.Name != name || g.Nnodes != 4 || g.Ntets != 1 {
+	if g.Name != name || g.Nnodes != 4 || g.Ncells != 1 {
 		c.t.Fatalf("%+v", g)
 	}
 	return b.String()
@@ -127,7 +128,8 @@ func TestRun(t *testing.T) {
 	if c.proxy.transfers("PUT") != pieces-1 {
 		t.Fatal(c.proxy.transfers("PUT"), "pieces sent again")
 	}
-	if !r.Uploaded || r.Grid != grid || r.Status != "converged" || r.Bytes < 3*api.PieceSize || r.StoredBytes > 2*api.PieceSize+100000 {
+	if !r.Uploaded || r.Grid != grid || r.Status != "converged" || r.System != "RTX 4090" || r.Metrics["iterations"] != float64(120) ||
+		r.Bytes < 3*api.PieceSize || r.StoredBytes > 2*api.PieceSize+100000 {
 		t.Fatalf("%+v", r)
 	}
 	if s := c.run("run", "unpushed", "."); s != "" {
@@ -151,21 +153,27 @@ func TestRun(t *testing.T) {
 	}
 	c.same("case", "copy", names...)
 
-	// More files, and a changed one
+	// More files, cat (text vs binary/oversized), and a changed one
+	c.write("case/small.bin", "header\x00\x01\x02")
 	c.run("run", "push", "case", "--all")
 	c.run("run", "pull", id, "--only", "notes/drag + lift é.md")
 	c.same("case", "run_"+id, "notes/drag + lift é.md")
+	if got := c.run("run", "cat", id, "notes/drag + lift é.md"); got != "not from kawa" {
+		t.Fatalf("cat: %q", got)
+	}
+	c.fail("not a text file", "run", "cat", id, "small.bin")
+	c.fail("above --max-size", "run", "cat", id, "a_volume.szplt")
 	c.write("case/metadata.json", strings.Replace(metadata, "4090", "5090", 1))
 	c.fail("the local file differs", "run", "push", "case")
 
-	// A run that starts from its flow file
-	c.write("second/metadata.json", metadata)
+	// A run that starts from its flow file (without optional metrics)
+	c.write("second/metadata.json", `{"status": "converged", "started_at": "2026-12-27T14:02:11Z", "finished_at": "2026-12-27T15:02:11Z", "commit": "b83aea9736797233e59556f5396d750db95a6c95", "patched": false, "system": "RTX 4090"}`)
 	c.write("second/input.toml", input(grid)+flowFile)
 	c.fail("give its run with --flow-from", "run", "push", "second", "-c", "run", "-l", "second")
 	second := fmt.Sprint(output[api.Run](c, "run", "push", "second", "-c", "run", "-l", "second", "--flow-from", id, "--json").ID)
 	c.run("run", "edit", second, "-l", "edited")
 	runs := output[[]api.Run](c, "run", "ls", "-c", "run", "--input", `{"code_run_control": {}}`, "--json")
-	if len(runs) != 1 || runs[0].Label != "edited" || fmt.Sprint(*runs[0].FlowFrom) != id {
+	if len(runs) != 1 || runs[0].Label != "edited" || runs[0].System != "RTX 4090" || fmt.Sprint(*runs[0].FlowFrom) != id {
 		t.Fatalf("%+v", runs)
 	}
 
@@ -175,7 +183,7 @@ func TestRun(t *testing.T) {
 	c.fail("gave its flow file to another run", "run", "rm", id, "--yes")
 	c.fail("is used by a run", "grid", "rm", grid, "--yes")
 	c.run("run", "rm", second, "--yes")
-	if n := len(output[api.RunFiles](c, "run", "show", id).Files); n != len(names)+1 {
+	if n := len(output[api.RunFiles](c, "run", "show", id).Files); n != len(names)+2 {
 		t.Fatal(n, "files left in the other run")
 	}
 	c.run("run", "rm", id, "--yes")

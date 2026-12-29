@@ -20,8 +20,8 @@ import (
 //go:embed schema.sql
 var schema string
 
-const gridColumns = "name, sha256, bytes, nnodes, ntets"
-const runColumns = "id, campaign, label, grid, flow_from, commit, patched, input, gpu, status, " +
+const gridColumns = "name, sha256, bytes, nnodes, ncells"
+const runColumns = "id, campaign, label, grid, flow_from, commit, patched, input, metrics, system, status, " +
 	"started_at, finished_at, uploaded, bytes, stored_bytes"
 
 type database struct {
@@ -78,9 +78,9 @@ func (d *database) grid(ctx context.Context, name string) (api.Grid, error) {
 
 // insertGrid returns pgx.ErrNoRows if the grid exists.
 func (d *database) insertGrid(ctx context.Context, g api.Grid) (api.Grid, error) {
-	rows, _ := d.pool.Query(ctx, "insert into grid (name, sha256, bytes, nnodes, ntets) "+
+	rows, _ := d.pool.Query(ctx, "insert into grid (name, sha256, bytes, nnodes, ncells) "+
 		"values ($1, $2, $3, $4, $5) on conflict (name) do nothing returning "+gridColumns,
-		g.Name, g.Sha256, g.Bytes, g.Nnodes, g.Ntets)
+		g.Name, g.Sha256, g.Bytes, g.Nnodes, g.Ncells)
 	return pgx.CollectExactlyOneRow(rows, pgx.RowToStructByName[api.Grid])
 }
 
@@ -126,12 +126,16 @@ func (d *database) run(ctx context.Context, id int64) (api.Run, error) {
 }
 
 func (d *database) insertRun(ctx context.Context, r api.RunRow) (int64, error) {
+	metrics := r.Metrics
+	if metrics == nil {
+		metrics = map[string]any{}
+	}
 	var id int64
 	err := d.pool.QueryRow(ctx, "insert into run (campaign, label, grid, flow_from, commit, patched, "+
-		"input, gpu, status, started_at, finished_at) "+
-		"values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning id",
+		"input, metrics, system, status, started_at, finished_at) "+
+		"values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) returning id",
 		r.Campaign, r.Label, r.Grid, r.FlowFrom, r.Commit, r.Patched,
-		r.Input, r.Gpu, r.Status, r.StartedAt, r.FinishedAt).Scan(&id)
+		r.Input, metrics, r.System, r.Status, r.StartedAt, r.FinishedAt).Scan(&id)
 	return id, err
 }
 

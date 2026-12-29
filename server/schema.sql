@@ -3,7 +3,7 @@ create table grid (
     sha256 text not null check (sha256 ~ '^[0-9a-f]{64}$'),
     bytes  bigint not null check (bytes > 0),
     nnodes bigint not null,
-    ntets  bigint not null
+    ncells bigint not null
 );
 
 create table run (
@@ -15,7 +15,8 @@ create table run (
     commit       text not null check (commit ~ '^[0-9a-f]{40}$'),
     patched      boolean not null,                   -- true: build.patch is among the files
     input        jsonb not null,                     -- entire input.toml
-    gpu          text not null,
+    metrics      jsonb not null default '{}'::jsonb, -- final scalar metrics of the solver
+    system       text not null,
     status       text not null check (status in ('converged', 'max_iterations', 'stopped')),
     started_at   timestamptz not null,
     finished_at  timestamptz not null,

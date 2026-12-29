@@ -9,9 +9,9 @@ import (
 	"strings"
 )
 
-// gridCounts reads the numbers of nodes and tetrahedra. The header is 7 integers: nnodes, ntria, nquad, ntet, npyr, nprs,
-// nhex. The size of the file is compared with them, which catches a truncated file or a wrong suffix.
-func gridCounts(path string) (nnodes, ntets int64, err error) {
+// gridCounts reads the numbers of nodes and volume cells. The header is 7 integers: nnodes, ntria, nquad, ntet, npyr,
+// nprs, nhex. The size of the file is compared with them, which catches a truncated file or a wrong suffix.
+func gridCounts(path string) (nnodes, ncells int64, err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return 0, 0, err
@@ -45,5 +45,6 @@ func gridCounts(path string) (nnodes, ntets int64, err error) {
 	if n[0] == 0 || info.Size() < integers*bytesPerInteger+3*int64(n[0])*bytesPerReal-1 {
 		return 0, 0, fmt.Errorf("%s: the size of the file does not match its UGRID header", path)
 	}
-	return int64(n[0]), int64(n[3]), nil
+	ncells = int64(n[3]) + int64(n[4]) + int64(n[5]) + int64(n[6])
+	return int64(n[0]), ncells, nil
 }

@@ -27,11 +27,15 @@ The file ~/.kawalog/config.json gives the address of the server and the token:
 
   {"server": "https://...", "token": "..."}
 
+The flags --server and --token, or the environment variables KAWALOG_SERVER and KAWALOG_TOKEN, override the file.
+
 A token can have the rights to read (r), to read and write (rw), or to read, write and delete (rwd).`
 
 type commands struct {
-	Grid gridCommands `cmd:"" help:"Grids of the catalog."`
-	Run  runCommands  `cmd:"" help:"Runs of the catalog."`
+	Server string       `env:"KAWALOG_SERVER" help:"Address of the server. Overrides ~/.kawalog/config.json."`
+	Token  string       `env:"KAWALOG_TOKEN" help:"Bearer token. Overrides ~/.kawalog/config.json."`
+	Grid   gridCommands `cmd:"" help:"Grids of the catalog."`
+	Run    runCommands  `cmd:"" help:"Runs of the catalog."`
 }
 
 type gridCommands struct {
@@ -44,6 +48,7 @@ type gridCommands struct {
 type runCommands struct {
 	Ls       runLs       `cmd:"" help:"Show the runs, with the latest run first."`
 	Show     runShow     `cmd:"" help:"Show all data of a run and the list of its files, in JSON."`
+	Cat      runCat      `cmd:"" help:"Write a text file of a run to standard output."`
 	Push     runPush     `cmd:"" help:"Send a run folder to the catalog."`
 	Pull     runPull     `cmd:"" help:"Get the files of a run from the catalog."`
 	Unpushed runUnpushed `cmd:"" help:"Show the runs in a folder that are not in the catalog."`
@@ -54,14 +59,16 @@ type runCommands struct {
 func main() {
 	var c commands
 	k := kong.Parse(&c, kong.Name("kawalog"), kong.Description(description), kong.ConfigureHelp(kong.HelpOptions{Compact: true}))
+	cliSettings = settings{Server: c.Server, Token: c.Token}
 	k.FatalIfErrorf(k.Run())
 }
 
 // Command line
 
-// Transfer is the flag of the commands that send or get files.
+// Transfer holds the flags of the commands that send or get files.
 type Transfer struct {
-	Workers int `short:"j" default:"32" help:"Number of parallel transfers. A smaller number uses less memory."`
+	Workers int  `short:"j" default:"32" help:"Number of parallel transfers. A smaller number uses less memory."`
+	Quiet   bool `short:"q" help:"Do not show the transfer progress."`
 }
 
 // Validate is called by kong. Without workers, nothing would be transferred.
@@ -94,20 +101,37 @@ type settings struct {
 	Token  string `json:"token"`  // its token
 }
 
+// cliSettings holds the server and token from flags or environment variables, overriding ~/.kawalog/config.json.
+var cliSettings settings
+
 func readSettings() (settings, error) {
-	var s settings
+	s := cliSettings
+	if s.Server != "" && s.Token != "" {
+		return s, nil
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return s, err
 	}
 	path := filepath.Join(home, ".kawalog", "config.json")
 	text, err := os.ReadFile(path)
-	if err != nil {
+	if err != nil && !os.IsNotExist(err) {
 		return s, err
 	}
-	err = json.Unmarshal(text, &s)
-	if err != nil || s.Server == "" || s.Token == "" {
-		return s, fmt.Errorf(`%s must be {"server": "https://...", "token": "..."}`, path)
+	if err == nil {
+		var file settings
+		if json.Unmarshal(text, &file) != nil {
+			return s, fmt.Errorf(`%s must be {"server": "https://...", "token": "..."}`, path)
+		}
+		if s.Server == "" {
+			s.Server = file.Server
+		}
+		if s.Token == "" {
+			s.Token = file.Token
+		}
+	}
+	if s.Server == "" || s.Token == "" {
+		return s, fmt.Errorf(`set KAWALOG_SERVER and KAWALOG_TOKEN, or write {"server": "https://...", "token": "..."} in %s`, path)
 	}
 	return s, nil
 }
@@ -203,9 +227,9 @@ func (c *gridLs) Run() error {
 		return printJSON(grids)
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "NAME\tNODES\tTETS\tSIZE")
+	fmt.Fprintln(w, "NAME\tNODES\tCELLS\tSIZE")
 	for _, g := range grids {
-		fmt.Fprintf(w, "%s\t%d\t%d\t%s\n", g.Name, g.Nnodes, g.Ntets, size(g.Bytes))
+		fmt.Fprintf(w, "%s\t%d\t%d\t%s\n", g.Name, g.Nnodes, g.Ncells, size(g.Bytes))
 	}
 	return w.Flush()
 }
@@ -238,7 +262,7 @@ func (c *gridPush) Run() error {
 	if err != nil {
 		return err
 	}
-	nnodes, ntets, err := gridCounts(c.File)
+	nnodes, ncells, err := gridCounts(c.File)
 	if err != nil {
 		return err
 	}
@@ -251,11 +275,11 @@ func (c *gridPush) Run() error {
 	if err != nil {
 		return err
 	}
-	err = upload([]string{c.File}, []api.UploadPlan{plan}, c.Workers)
+	err = upload([]string{c.File}, []api.UploadPlan{plan}, c.Transfer)
 	if err != nil {
 		return err
 	}
-	row := api.Grid{Name: name, Sha256: hash, Bytes: bytes, Nnodes: nnodes, Ntets: ntets}
+	row := api.Grid{Name: name, Sha256: hash, Bytes: bytes, Nnodes: nnodes, Ncells: ncells}
 	err = callAgain("POST", "/grids", row, nil)
 	if err != nil {
 		return err
@@ -263,7 +287,7 @@ func (c *gridPush) Run() error {
 	if c.JSON {
 		return printJSON(row)
 	}
-	fmt.Printf("grid %s: %d nodes, %d tets, %s\n", name, nnodes, ntets, size(bytes))
+	fmt.Printf("grid %s: %d nodes, %d cells, %s\n", name, nnodes, ncells, size(bytes))
 	return nil
 }
 
@@ -298,7 +322,7 @@ func (c *gridPull) Run() error {
 	if err != nil {
 		return err
 	}
-	err = download([]string{path}, []api.Download{{Path: g.Name, Bytes: g.Bytes, Pieces: g.Pieces}}, c.Workers)
+	err = download([]string{path}, []api.Download{{Path: g.Name, Bytes: g.Bytes, Pieces: g.Pieces}}, c.Transfer)
 	if err != nil {
 		return err
 	}

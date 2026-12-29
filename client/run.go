@@ -33,12 +33,13 @@ type record struct {
 
 // metadata is the content of metadata.json, which kawa writes last: a run without it has failed or has not ended.
 type metadata struct {
-	Status     string    `json:"status"`      // converged, max_iterations or stopped
-	StartedAt  time.Time `json:"started_at"`  // start of the run
-	FinishedAt time.Time `json:"finished_at"` // end of the run
-	Commit     string    `json:"commit"`      // commit of the executable
-	Patched    bool      `json:"patched"`     // the source differed from it by build.patch
-	Gpu        string    `json:"gpu"`         // name of the GPU
+	Status     string         `json:"status"`      // converged, max_iterations or stopped
+	StartedAt  time.Time      `json:"started_at"`  // start of the run
+	FinishedAt time.Time      `json:"finished_at"` // end of the run
+	Commit     string         `json:"commit"`      // commit of the executable
+	Patched    bool           `json:"patched"`     // the source differed from it by build.patch
+	System     string         `json:"system"`      // hardware that ran the solver
+	Metrics    map[string]any `json:"metrics"`     // optional final scalar metrics of the solver
 }
 
 func readJSON(path string, out any) error {
@@ -120,7 +121,8 @@ func runRow(folder string) (api.RunRow, error) {
 		Commit:     m.Commit,
 		Patched:    m.Patched,
 		Input:      input,
-		Gpu:        m.Gpu,
+		Metrics:    m.Metrics,
+		System:     m.System,
 		Status:     m.Status,
 		StartedAt:  m.StartedAt,
 		FinishedAt: m.FinishedAt,
@@ -279,7 +281,7 @@ func (c *runPush) Run() error {
 	for i, f := range files {
 		paths[i] = filepath.Join(folder, filepath.FromSlash(f.Path))
 	}
-	err = upload(paths, plans, c.Workers)
+	err = upload(paths, plans, c.Transfer)
 	if err != nil {
 		return fmt.Errorf("%w\nrun %d is not complete: run the command again to resume", err, rec.ID)
 	}
@@ -410,7 +412,7 @@ func (c *runPull) Run() error {
 	if err != nil {
 		return err
 	}
-	err = download(paths, downloads, c.Workers)
+	err = download(paths, downloads, c.Transfer)
 	if err != nil {
 		return err
 	}
@@ -495,6 +497,32 @@ func (c *runShow) Run() error {
 	return printJSON(r)
 }
 
+type runCat struct {
+	ID      int64  `arg:"" help:"Number of the run."`
+	File    string `arg:"" help:"Path of the text file in the run."`
+	MaxSize int64  `default:"67108864" help:"Refuse files larger than this size in bytes (default 64 MiB)."`
+}
+
+func (*runCat) Help() string {
+	return `Only plain text files (UTF-8 / ASCII) are printed. Binary files and files larger than --max-size are refused.`
+}
+
+func (c *runCat) Run() error {
+	if c.MaxSize < 0 {
+		return fmt.Errorf("--max-size must be 0 or more")
+	}
+	var downloads []api.Download
+	err := callAgain("POST", fmt.Sprintf("/runs/%d/downloads", c.ID), api.PathList{Paths: []string{c.File}}, &downloads)
+	if err != nil {
+		return err
+	}
+	d := downloads[0]
+	if d.Bytes > c.MaxSize {
+		return fmt.Errorf("%s is %s, above --max-size (%s); use kawalog run pull instead", d.Path, size(d.Bytes), size(c.MaxSize))
+	}
+	return cat(d, os.Stdout)
+}
+
 type runUnpushed struct {
 	Folder string `arg:"" help:"Folder that contains the run folders, at any depth."`
 	JSON   bool   `help:"Show the result in JSON."`
@@ -514,17 +542,39 @@ type unpushed struct {
 	Error  string `json:"error,omitempty"`  // why metadata.json cannot be read
 }
 
+// findRuns returns the run folders below folder, identified by metadata.json. It skips .git and does not look inside a
+// run folder.
+func findRuns(folder string) ([]string, error) {
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		if e.Name() == "metadata.json" && !e.IsDir() {
+			return []string{folder}, nil
+		}
+	}
+	var folders []string
+	for _, e := range entries {
+		if !e.IsDir() || e.Name() == ".git" {
+			continue
+		}
+		more, err := findRuns(filepath.Join(folder, e.Name()))
+		if err != nil {
+			return nil, err
+		}
+		folders = append(folders, more...)
+	}
+	return folders, nil
+}
+
 func (c *runUnpushed) Run() error {
-	files, err := listFolder(c.Folder, "", true)
+	folders, err := findRuns(c.Folder)
 	if err != nil {
 		return err
 	}
 	found := []unpushed{}
-	for _, f := range files {
-		if path.Base(f.Path) != "metadata.json" {
-			continue
-		}
-		folder := filepath.Join(c.Folder, filepath.FromSlash(path.Dir(f.Path)))
+	for _, folder := range folders {
 		var m metadata
 		err = readJSON(filepath.Join(folder, "metadata.json"), &m)
 		if err != nil {
