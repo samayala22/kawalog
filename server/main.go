@@ -1,17 +1,4 @@
 // kawalogd is the server of the catalog of grids and runs: rows in Postgres, files in S4.
-//
-//	kawalogd serve    answer the requests
-//	kawalogd init     create the tables
-//	kawalogd token    print a new token and the TOKEN_SHA256 of the server
-//	kawalogd backup   write a dump of the database in backups/ of the bucket
-//
-// Its configuration is in environment variables:
-//
-//	PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD, PGSSLMODE   the database
-//	S4_ENDPOINT, S4_BUCKET, S4_ACCESS_KEY, S4_SECRET_KEY        the bucket
-//	S4_PREFIX      put before all keys, for tests
-//	TOKEN_SHA256   SHA-256 of the token, in hexadecimal
-//	LISTEN         address of the server, 127.0.0.1:8090 by default
 package main
 
 import (
@@ -24,30 +11,60 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
+
+	"github.com/alecthomas/kong"
 )
+
+const description = `Server of kawalog, the catalog of grids and runs.
+
+These environment variables give the configuration:
+
+  PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD, PGSSLMODE   the database
+  S4_ENDPOINT, S4_BUCKET, S4_ACCESS_KEY, S4_SECRET_KEY        the bucket
+  S4_PREFIX           text before all keys, only for tests
+  TOKEN_R_SHA256      hash of the token that can read
+  TOKEN_RW_SHA256     hash of the token that can read and write
+  TOKEN_RWD_SHA256    hash of the token that can read, write and delete
+  LISTEN              address of the server, 127.0.0.1:8090 by default`
+
+type commands struct {
+	Serve  serveCommand  `cmd:"" help:"Start the server."`
+	Init   initCommand   `cmd:"" help:"Make the tables in an empty database."`
+	Token  tokenCommand  `cmd:"" help:"Show three new tokens and their hashes. The server does not keep the tokens."`
+	Backup backupCommand `cmd:"" help:"Write a copy of the database to backups/ in the bucket. This command uses pg_dump."`
+}
+
+type serveCommand struct{}
+type initCommand struct{}
+type tokenCommand struct{}
+type backupCommand struct{}
 
 func main() {
 	log.SetFlags(0) // systemd adds the time
-	if len(os.Args) != 2 {
-		log.Fatal("usage: kawalogd serve | init | token | backup")
+	var c commands
+	k := kong.Parse(&c, kong.Name("kawalogd"), kong.Description(description))
+	k.FatalIfErrorf(k.Run())
+}
+
+// allRights are the rights of the three tokens.
+var allRights = []string{"r", "rw", "rwd"}
+
+func hashVariable(rights string) string {
+	return "TOKEN_" + strings.ToUpper(rights) + "_SHA256"
+}
+
+func tokensFromEnvironment() ([]token, error) {
+	var tokens []token
+	for _, rights := range allRights {
+		hash, err := hex.DecodeString(os.Getenv(hashVariable(rights)))
+		if err != nil || len(hash) != sha256.Size {
+			return nil, fmt.Errorf("%s must be 64 hexadecimal digits: run kawalogd token", hashVariable(rights))
+		}
+		tokens = append(tokens, token{rights: rights, hash: [sha256.Size]byte(hash)})
 	}
-	var err error
-	switch os.Args[1] {
-	case "serve":
-		err = serve()
-	case "init":
-		err = initialize()
-	case "token":
-		printToken()
-	case "backup":
-		err = backup()
-	default:
-		err = fmt.Errorf("unknown command %s", os.Args[1])
-	}
-	if err != nil {
-		log.Fatal(err)
-	}
+	return tokens, nil
 }
 
 func storageFromEnvironment() (*storage, error) {
@@ -55,10 +72,10 @@ func storageFromEnvironment() (*storage, error) {
 		os.Getenv("S4_SECRET_KEY"), os.Getenv("S4_PREFIX"))
 }
 
-func serve() error {
-	hash, err := hex.DecodeString(os.Getenv("TOKEN_SHA256"))
-	if err != nil || len(hash) != sha256.Size {
-		return fmt.Errorf("TOKEN_SHA256 must be 64 hexadecimal digits: run kawalogd token")
+func (*serveCommand) Run() error {
+	tokens, err := tokensFromEnvironment()
+	if err != nil {
+		return err
 	}
 	s4, err := storageFromEnvironment()
 	if err != nil {
@@ -74,7 +91,7 @@ func serve() error {
 	}
 	h := http.Server{
 		Addr:              address,
-		Handler:           newHandler(&server{db: db, s4: s4, tokenHash: [sha256.Size]byte(hash)}),
+		Handler:           newHandler(&server{db: db, s4: s4, tokens: tokens}),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      5 * time.Minute, // deleting a large run takes many requests to S4
@@ -84,7 +101,7 @@ func serve() error {
 	return h.ListenAndServe()
 }
 
-func initialize() error {
+func (*initCommand) Run() error {
 	ctx := context.Background()
 	db, err := openDatabase(ctx)
 	if err != nil {
@@ -93,17 +110,19 @@ func initialize() error {
 	return db.createTables(ctx)
 }
 
-func printToken() {
-	b := make([]byte, 32)
-	rand.Read(b)
-	token := hex.EncodeToString(b)
-	hash := sha256.Sum256([]byte(token))
-	fmt.Printf("token         %s\nTOKEN_SHA256  %x\n", token, hash)
+func (*tokenCommand) Run() error {
+	for _, rights := range allRights {
+		b := make([]byte, 32)
+		rand.Read(b)
+		text := hex.EncodeToString(b)
+		fmt.Printf("token %s: %s\n%s=%x\n\n", rights, text, hashVariable(rights), sha256.Sum256([]byte(text)))
+	}
+	return nil
 }
 
-// backup writes the dump to a temporary file first, so that a failure of pg_dump leaves nothing in S4. Restore it with
+// Run writes the dump to a temporary file first, so that a failure of pg_dump leaves nothing in S4. Restore it with
 // pg_restore.
-func backup() error {
+func (*backupCommand) Run() error {
 	s4, err := storageFromEnvironment()
 	if err != nil {
 		return err

@@ -217,17 +217,28 @@ func listFolder(folder, below string, deep bool) ([]api.File, error) {
 	return files, nil
 }
 
-func runPush(args []string) error {
-	flags := newFlags("run push")
-	campaign := flags.String("c", "", "campaign: set of runs it belongs to")
-	label := flags.String("l", "", "label: what makes this run different from the others")
-	flowFrom := flags.Int64("flow-from", -1, "number of the run that wrote its flow_file; 0 if it is not in the catalog")
-	all := flags.Bool("all", false, "also the files that kawa did not write")
-	workers := workersFlag(flags)
-	folder, err := parseAfter(flags, args, "the run folder")
-	if err != nil {
-		return err
-	}
+type runPush struct {
+	Folder   string `arg:"" help:"Output folder of kawa."`
+	Campaign string `short:"c" help:"Name of the set of runs that contains this run."`
+	Label    string `short:"l" help:"Text that tells the difference between this run and the other runs."`
+	FlowFrom *int64 `placeholder:"ID" help:"Number of the run that wrote the flow_file of the input. Use 0 if that run is not in the catalog."`
+	All      bool   `help:"Send all files in the folder, not only the files of kawa."`
+	JSON     bool   `help:"Show the result in JSON."`
+	Transfer
+}
+
+func (*runPush) Help() string {
+	return `The first push of a folder must have a campaign and a label. If the input has a flow_file, it must also have --flow-from.
+
+The grid of the run must be in the catalog. Use "kawalog grid push" to send it.
+
+The folder must have the file metadata.json. Kawa writes this file at the end of a run. If the file is not there, the run did not complete, and you cannot push it.
+
+If the transfer stops, give the command again with only the folder. It sends only the missing data. Do the same to add new files to the run. You cannot replace a file that is in the catalog.`
+}
+
+func (c *runPush) Run() error {
+	folder := c.Folder
 	rec, err := readRecord(folder)
 	if err != nil {
 		return err
@@ -236,19 +247,19 @@ func runPush(args []string) error {
 	if err != nil {
 		return err
 	}
-	files, err := runFiles(folder, row.Input, *all)
+	files, err := runFiles(folder, row.Input, c.All)
 	if err != nil {
 		return err
 	}
 	if rec.ID != 0 {
-		fmt.Printf("run %d is this folder: adding the files that it does not have\n", rec.ID)
+		fmt.Fprintf(os.Stderr, "run %d is this folder: adding the files that it does not have\n", rec.ID)
 	} else {
-		if *campaign == "" || *label == "" {
-			return fmt.Errorf("give a campaign with -c and a label with -l")
+		if c.Campaign == "" || c.Label == "" {
+			return fmt.Errorf("give a campaign with --campaign and a label with --label")
 		}
-		row.Campaign = *campaign
-		row.Label = *label
-		row.FlowFrom, err = flowRun(row.Input, *flowFrom)
+		row.Campaign = c.Campaign
+		row.Label = c.Label
+		row.FlowFrom, err = flowRun(row.Input, c.FlowFrom)
 		if err != nil {
 			return err
 		}
@@ -265,16 +276,15 @@ func runPush(args []string) error {
 		return err
 	}
 	paths := make([]string, len(files))
-	total := int64(0)
 	for i, f := range files {
 		paths[i] = filepath.Join(folder, filepath.FromSlash(f.Path))
-		total += f.Bytes
 	}
-	err = upload(paths, plans, *workers)
+	err = upload(paths, plans, c.Workers)
 	if err != nil {
 		return fmt.Errorf("%w\nrun %d is not complete: run the command again to resume", err, rec.ID)
 	}
-	err = callAgain("POST", fmt.Sprintf("/runs/%d/complete", rec.ID), list, nil)
+	var r api.Run
+	err = callAgain("POST", fmt.Sprintf("/runs/%d/complete", rec.ID), list, &r)
 	if err != nil {
 		return err
 	}
@@ -283,29 +293,33 @@ func runPush(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("run %d: %d files, %s\n", rec.ID, len(files), size(total))
+	if c.JSON {
+		r.Input = nil // as in run ls
+		return printJSON(r)
+	}
+	fmt.Printf("run %d: %s, %s in S4\n", r.ID, size(r.Bytes), size(r.StoredBytes))
 	return nil
 }
 
-// flowRun checks the flag -flow-from, -1 if it is not given, against flow_file of the input: a run that starts from a flow
+// flowRun checks the flag --flow-from, nil if it is not given, against flow_file of the input: a run that starts from a flow
 // file must say which run wrote it. It returns nil if there is none in the catalog.
-func flowRun(input map[string]any, id int64) (*int64, error) {
+func flowRun(input map[string]any, id *int64) (*int64, error) {
 	control, _ := input["code_run_control"].(map[string]any)
 	file, _ := control["flow_file"].(string)
-	if file == "" && id != -1 {
-		return nil, fmt.Errorf("the run started from freestream: do not use -flow-from")
+	if file == "" && id != nil {
+		return nil, fmt.Errorf("the run started from freestream: do not use --flow-from")
 	}
-	if file != "" && id < 0 {
-		return nil, fmt.Errorf("the run started from %s: give its run with -flow-from, 0 if it is not in the catalog", file)
+	if file != "" && id == nil {
+		return nil, fmt.Errorf("the run started from %s: give its run with --flow-from, 0 if it is not in the catalog", file)
 	}
-	if id <= 0 {
+	if id != nil && *id == 0 {
 		return nil, nil
 	}
-	return &id, nil
+	return id, nil
 }
 
 // addRun makes the row and saves its number in the folder. The request is not repeated: if only its answer was lost, that
-// would make a second run. The first one then stays without files, in run ls -incomplete.
+// would make a second run. The first one then stays without files, in run ls --incomplete.
 func addRun(folder string, row api.RunRow) (record, error) {
 	var grids []api.Grid
 	err := callAgain("GET", "/grids", nil, &grids)
@@ -319,7 +333,7 @@ func addRun(folder string, row api.RunRow) (record, error) {
 	err = call("POST", "/runs", row, &id)
 	var p problem
 	if err != nil && !errors.As(err, &p) {
-		return record{}, fmt.Errorf("%w\nthe run may have been created: see kawalog run ls -incomplete", err)
+		return record{}, fmt.Errorf("%w\nthe run may have been created: see kawalog run ls --incomplete", err)
 	}
 	if err != nil {
 		return record{}, err
@@ -337,40 +351,41 @@ func hasGrid(grids []api.Grid, name string) bool {
 	return false
 }
 
-func runPull(args []string) error {
-	flags := newFlags("run pull")
-	only := flags.String("only", "", "files to pull, separated by commas; all by default")
-	folder := flags.String("o", "", "folder for the files, run_<id> by default")
-	workers := workersFlag(flags)
-	text, err := parseAfter(flags, args, "the number of the run")
-	if err != nil {
-		return err
-	}
-	id, err := parseID(text)
-	if err != nil {
-		return err
-	}
-	if *folder == "" {
-		*folder = "run_" + text
+type runPull struct {
+	ID     int64    `arg:"" help:"Number of the run."`
+	Only   []string `placeholder:"FILE" help:"Files to get, with commas between them. The default is all files."`
+	Output string   `short:"o" help:"Folder for the files. The default is run_<id>."`
+	Transfer
+}
+
+func (*runPull) Help() string {
+	return `If the transfer stops, give the same command again. It gets only the missing data.
+
+The command keeps a file that is already there and is the same. If that file is different, the command stops.`
+}
+
+func (c *runPull) Run() error {
+	id, folder := c.ID, c.Output
+	if folder == "" {
+		folder = fmt.Sprintf("run_%d", id)
 	}
 	var r api.RunFiles
-	err = callAgain("GET", fmt.Sprintf("/runs/%d", id), nil, &r)
+	err := callAgain("GET", fmt.Sprintf("/runs/%d", id), nil, &r)
 	if err != nil {
 		return err
 	}
-	rec, err := readRecord(*folder)
+	rec, err := readRecord(folder)
 	if err != nil {
 		return err
 	}
 	if rec.ID != 0 && rec.ID != id {
-		return fmt.Errorf("%s holds run %d", *folder, rec.ID)
+		return fmt.Errorf("%s holds run %d", folder, rec.ID)
 	}
-	var names []string
-	for _, f := range r.Files {
-		names = append(names, f.Path)
-	}
-	if *only != "" {
-		names = strings.Split(*only, ",")
+	names := c.Only
+	if len(names) == 0 {
+		for _, f := range r.Files {
+			names = append(names, f.Path)
+		}
 	}
 	if len(names) == 0 {
 		return fmt.Errorf("run %d has no files", id)
@@ -385,57 +400,74 @@ func runPull(args []string) error {
 		if !filepath.IsLocal(filepath.FromSlash(d.Path)) {
 			return fmt.Errorf("the server gave a path outside of the folder: %q", d.Path)
 		}
-		paths[i] = filepath.Join(*folder, filepath.FromSlash(d.Path))
+		paths[i] = filepath.Join(folder, filepath.FromSlash(d.Path))
 		err = os.MkdirAll(filepath.Dir(paths[i]), 0o755)
 		if err != nil {
 			return err
 		}
 	}
-	err = writeRecord(*folder, record{ID: id, Uploaded: r.Uploaded})
+	err = writeRecord(folder, record{ID: id, Uploaded: r.Uploaded})
 	if err != nil {
 		return err
 	}
-	err = download(paths, downloads, *workers)
+	err = download(paths, downloads, c.Workers)
 	if err != nil {
 		return err
 	}
-	fmt.Println(*folder)
+	fmt.Println(folder)
 	return finish(paths)
 }
 
-func runLs(args []string) error {
-	flags := newFlags("run ls")
-	names := []string{"campaign", "grid", "status", "commit", "label", "input"}
-	values := make([]*string, len(names))
-	for i, name := range names {
-		values[i] = flags.String(name, "", "only the runs with this "+name)
-	}
-	incomplete := flags.Bool("incomplete", false, "only the runs whose push is not finished")
-	limit := flags.Int("limit", 50, "number of runs")
-	before := flags.Int64("before", 0, "only the runs below this number")
-	err := parse(flags, args)
-	if err != nil {
-		return err
-	}
-	query := url.Values{"limit": {strconv.Itoa(*limit)}}
-	for i, name := range names {
-		if *values[i] != "" {
-			query.Set(name, *values[i])
+type runLs struct {
+	Campaign   string `short:"c" help:"Show only the runs of this campaign."`
+	Label      string `short:"l" help:"Show only the runs with this text in the label."`
+	Grid       string `help:"Show only the runs of this grid: <family>/<file>."`
+	Status     string `help:"Show only the runs with this status: converged, max_iterations or stopped."`
+	Commit     string `help:"Show only the runs of this commit of kawa. You can give only the first digits."`
+	Input      string `placeholder:"JSON" help:"Show only the runs whose input contains this JSON."`
+	Incomplete bool   `help:"Show only the runs whose first push did not complete."`
+	Limit      int    `default:"50" help:"Maximum number of runs."`
+	Before     int64  `placeholder:"ID" help:"Show only the runs with a smaller number."`
+	JSON       bool   `help:"Show the result in JSON, without the input of the runs."`
+}
+
+func (*runLs) Help() string {
+	return `If you give more than one filter, the command shows the runs that agree with all of them.
+
+Example of --input: '{"solver_parameters": {"gcr_max_projections": 50}}'`
+}
+
+func (c *runLs) Run() error {
+	query := url.Values{"limit": {strconv.Itoa(c.Limit)}}
+	filters := [][2]string{{"campaign", c.Campaign}, {"label", c.Label}, {"grid", c.Grid}, {"status", c.Status},
+		{"commit", c.Commit}, {"input", c.Input}}
+	for _, f := range filters {
+		if f[1] != "" {
+			query.Set(f[0], f[1])
 		}
 	}
-	if *incomplete {
+	if c.Incomplete {
 		query.Set("incomplete", "1")
 	}
-	if *before != 0 {
-		query.Set("before", strconv.FormatInt(*before, 10))
+	if c.Before != 0 {
+		query.Set("before", strconv.FormatInt(c.Before, 10))
 	}
 	var runs []api.Run
-	err = callAgain("GET", "/runs?"+query.Encode(), nil, &runs)
+	err := callAgain("GET", "/runs?"+query.Encode(), nil, &runs)
 	if err != nil {
 		return err
 	}
+	if len(runs) == c.Limit { // printed after the table
+		defer fmt.Fprintf(os.Stderr, "there may be more: --before %d\n", runs[len(runs)-1].ID)
+	}
+	if c.JSON {
+		for i := range runs {
+			runs[i].Input = nil // long, and in run show
+		}
+		return printJSON(runs)
+	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "RUN\tCAMPAIGN\tLABEL\tGRID\tSTATUS\tCOMMIT\tSTARTED\tPUSH")
+	fmt.Fprintln(w, "RUN\tCAMPAIGN\tLABEL\tGRID\tSTATUS\tCOMMIT\tSTARTED\tSIZE\tIN S4\tPUSH")
 	for _, r := range runs {
 		commit, push := r.Commit[:8], "done"
 		if r.Patched {
@@ -444,110 +476,118 @@ func runLs(args []string) error {
 		if !r.Uploaded {
 			push = "incomplete"
 		}
-		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.ID, r.Campaign, r.Label, r.Grid, r.Status, commit,
-			r.StartedAt.Format("2006-01-02 15:04"), push)
+		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.ID, r.Campaign, r.Label, r.Grid, r.Status, commit,
+			r.StartedAt.Format("2006-01-02 15:04"), size(r.Bytes), size(r.StoredBytes), push)
 	}
-	err = w.Flush()
-	if len(runs) == *limit {
-		fmt.Printf("there may be more: -before %d\n", runs[len(runs)-1].ID)
-	}
-	return err
+	return w.Flush()
 }
 
-func runShow(args []string) error {
-	text, err := parseAfter(newFlags("run show"), args, "the number of the run")
-	if err != nil {
-		return err
-	}
-	id, err := parseID(text)
-	if err != nil {
-		return err
-	}
+type runShow struct {
+	ID int64 `arg:"" help:"Number of the run."`
+}
+
+func (c *runShow) Run() error {
 	var r api.RunFiles
-	err = callAgain("GET", fmt.Sprintf("/runs/%d", id), nil, &r)
+	err := callAgain("GET", fmt.Sprintf("/runs/%d", c.ID), nil, &r)
 	if err != nil {
 		return err
 	}
-	e := json.NewEncoder(os.Stdout)
-	e.SetIndent("", "  ")
-	e.SetEscapeHTML(false)
-	return e.Encode(r)
+	return printJSON(r)
 }
 
-func runUnpushed(args []string) error {
-	folder, err := parseAfter(newFlags("run unpushed"), args, "the folder to search")
+type runUnpushed struct {
+	Folder string `arg:"" help:"Folder that contains the run folders, at any depth."`
+	JSON   bool   `help:"Show the result in JSON."`
+}
+
+func (*runUnpushed) Help() string {
+	return `The command looks for folders with the file metadata.json. Thus it does not show a run that did not complete.
+
+Use this command before you delete the folder or the instance.`
+}
+
+// unpushed is a run folder that is not completely in the catalog.
+type unpushed struct {
+	Folder string `json:"folder"`           // run folder
+	Status string `json:"status,omitempty"` // how the run ended
+	Run    int64  `json:"run,omitempty"`    // number of the run, if a push has started
+	Error  string `json:"error,omitempty"`  // why metadata.json cannot be read
+}
+
+func (c *runUnpushed) Run() error {
+	files, err := listFolder(c.Folder, "", true)
 	if err != nil {
 		return err
 	}
-	files, err := listFolder(folder, "", true)
-	if err != nil {
-		return err
-	}
+	found := []unpushed{}
 	for _, f := range files {
 		if path.Base(f.Path) != "metadata.json" {
 			continue
 		}
-		run := filepath.Join(folder, filepath.FromSlash(path.Dir(f.Path)))
+		folder := filepath.Join(c.Folder, filepath.FromSlash(path.Dir(f.Path)))
 		var m metadata
-		err = readJSON(filepath.Join(run, "metadata.json"), &m)
+		err = readJSON(filepath.Join(folder, "metadata.json"), &m)
 		if err != nil {
-			fmt.Printf("%s  unreadable: %v\n", run, err)
+			found = append(found, unpushed{Folder: folder, Error: err.Error()})
 			continue
 		}
-		rec, err := readRecord(run)
+		rec, err := readRecord(folder)
 		if err != nil {
 			return err
 		}
+		if !rec.Uploaded {
+			found = append(found, unpushed{Folder: folder, Status: m.Status, Run: rec.ID})
+		}
+	}
+	if c.JSON {
+		return printJSON(found)
+	}
+	for _, u := range found {
 		switch {
-		case rec.ID == 0:
-			fmt.Printf("%s  %s\n", run, m.Status)
-		case !rec.Uploaded:
-			fmt.Printf("%s  %s, push of run %d not finished\n", run, m.Status, rec.ID)
+		case u.Error != "":
+			fmt.Printf("%s  unreadable: %s\n", u.Folder, u.Error)
+		case u.Run != 0:
+			fmt.Printf("%s  %s, push of run %d not finished\n", u.Folder, u.Status, u.Run)
+		default:
+			fmt.Printf("%s  %s\n", u.Folder, u.Status)
 		}
 	}
 	return nil
 }
 
-func runEdit(args []string) error {
-	flags := newFlags("run edit")
-	var campaign, label optionalText
-	flags.Var(&campaign, "c", "campaign")
-	flags.Var(&label, "l", "label")
-	text, err := parseAfter(flags, args, "the number of the run")
-	if err != nil {
-		return err
-	}
-	id, err := parseID(text)
-	if err != nil {
-		return err
-	}
-	edit := api.RunEdit{Campaign: campaign.value, Label: label.value}
-	if edit == (api.RunEdit{}) {
-		return fmt.Errorf("nothing to change: give -c or -l")
-	}
-	return callAgain("PATCH", fmt.Sprintf("/runs/%d", id), edit, nil)
+type runEdit struct {
+	ID       int64   `arg:"" help:"Number of the run."`
+	Campaign *string `short:"c" help:"New campaign."`
+	Label    *string `short:"l" help:"New label."`
 }
 
-func runRm(args []string) error {
-	flags := newFlags("run rm")
-	yes := flags.Bool("yes", false, "do not ask")
-	text, err := parseAfter(flags, args, "the number of the run")
-	if err != nil {
-		return err
+func (c *runEdit) Run() error {
+	edit := api.RunEdit{Campaign: c.Campaign, Label: c.Label}
+	if edit == (api.RunEdit{}) {
+		return fmt.Errorf("nothing to change: give --campaign or --label")
 	}
-	id, err := parseID(text)
-	if err != nil {
-		return err
-	}
+	return callAgain("PATCH", fmt.Sprintf("/runs/%d", c.ID), edit, nil)
+}
+
+type runRm struct {
+	ID  int64 `arg:"" help:"Number of the run."`
+	Yes bool  `short:"y" help:"Delete the run and do not ask."`
+}
+
+func (*runRm) Help() string {
+	return `You cannot get the files back after this command. If another run started from a flow file of this run, the server does not delete it.`
+}
+
+func (c *runRm) Run() error {
 	var r api.RunFiles
-	err = callAgain("GET", fmt.Sprintf("/runs/%d", id), nil, &r)
+	err := callAgain("GET", fmt.Sprintf("/runs/%d", c.ID), nil, &r)
 	p, answered := err.(problem)
 	switch {
 	case err == nil:
 		total, stored := int64(0), int64(0)
 		for _, f := range r.Files {
 			total += f.Bytes
-			stored += f.Stored
+			stored += f.StoredBytes
 			fmt.Printf("  %-40s %s\n", f.Path, size(f.Bytes))
 		}
 		fmt.Printf("run %d, %s, %s: %d files, %s, %s in S4\n", r.ID, r.Campaign, r.Label, len(r.Files), size(total), size(stored))
@@ -556,8 +596,8 @@ func runRm(args []string) error {
 	default:
 		return err
 	}
-	if !*yes && !confirm("Delete it? There is no way back.") {
+	if !c.Yes && !confirm("Delete it? There is no way back.") {
 		return fmt.Errorf("nothing deleted")
 	}
-	return callAgain("DELETE", fmt.Sprintf("/runs/%d", id), nil, nil)
+	return callAgain("DELETE", fmt.Sprintf("/runs/%d", c.ID), nil, nil)
 }

@@ -24,10 +24,16 @@ import (
 )
 
 type server struct {
-	db        *database
-	s4        *storage
-	tokenHash [sha256.Size]byte
-	api       huma.API
+	db     *database
+	s4     *storage
+	tokens []token
+	api    huma.API
+}
+
+// token is one of the three tokens. Its rights are r, rw or rwd: read, write, delete.
+type token struct {
+	rights string
+	hash   [sha256.Size]byte
 }
 
 const gridDir = "grids/"
@@ -89,24 +95,36 @@ func newHandler(s *server) http.Handler {
 	config := huma.DefaultConfig("kawalog", "1.0.0")
 	config.CreateHooks = nil // no $schema field in the answers
 	config.Components.SecuritySchemes = map[string]*huma.SecurityScheme{"token": {Type: "http", Scheme: "bearer"}}
-	config.Security = []map[string][]string{{"token": {}}}
 	s.api = humago.New(mux, config)
 	s.api.UseMiddleware(logRequest, s.checkToken)
 
-	huma.Get(s.api, "/grids", s.listGrids)
-	huma.Get(s.api, "/grids/{family}/{file}", s.getGrid)
-	huma.Post(s.api, "/grid-uploads", s.uploadGrid)
-	huma.Post(s.api, "/grids", s.addGrid)
-	huma.Delete(s.api, "/grids/{family}/{file}", s.deleteGrid)
-	huma.Get(s.api, "/runs", s.listRuns)
-	huma.Get(s.api, "/runs/{id}", s.getRun)
-	huma.Post(s.api, "/runs", s.addRun)
-	huma.Post(s.api, "/runs/{id}/uploads", s.uploadRun)
-	huma.Post(s.api, "/runs/{id}/complete", s.completeRun)
-	huma.Post(s.api, "/runs/{id}/downloads", s.downloadRun)
-	huma.Patch(s.api, "/runs/{id}", s.editRun)
-	huma.Delete(s.api, "/runs/{id}", s.deleteRun)
+	huma.Get(s.api, "/grids", s.listGrids, reads)
+	huma.Get(s.api, "/grids/{family}/{file}", s.getGrid, reads)
+	huma.Post(s.api, "/grid-uploads", s.uploadGrid, writes)
+	huma.Post(s.api, "/grids", s.addGrid, writes)
+	huma.Delete(s.api, "/grids/{family}/{file}", s.deleteGrid, deletes)
+	huma.Get(s.api, "/runs", s.listRuns, reads)
+	huma.Get(s.api, "/runs/{id}", s.getRun, reads)
+	huma.Post(s.api, "/runs", s.addRun, writes)
+	huma.Post(s.api, "/runs/{id}/uploads", s.uploadRun, writes)
+	huma.Post(s.api, "/runs/{id}/complete", s.completeRun, writes)
+	huma.Post(s.api, "/runs/{id}/downloads", s.downloadRun, reads)
+	huma.Patch(s.api, "/runs/{id}", s.editRun, writes)
+	huma.Delete(s.api, "/runs/{id}", s.deleteRun, deletes)
 	return mux
+}
+
+// reads, writes and deletes give the right that an operation needs. It is also in the OpenAPI description.
+func reads(o *huma.Operation) {
+	o.Security = []map[string][]string{{"token": {"r"}}}
+}
+
+func writes(o *huma.Operation) {
+	o.Security = []map[string][]string{{"token": {"w"}}}
+}
+
+func deletes(o *huma.Operation) {
+	o.Security = []map[string][]string{{"token": {"d"}}}
 }
 
 func logRequest(ctx huma.Context, next func(huma.Context)) {
@@ -116,10 +134,21 @@ func logRequest(ctx huma.Context, next func(huma.Context)) {
 }
 
 func (s *server) checkToken(ctx huma.Context, next func(huma.Context)) {
-	token, bearer := strings.CutPrefix(ctx.Header("Authorization"), "Bearer ")
-	hash := sha256.Sum256([]byte(token))
-	if !bearer || subtle.ConstantTimeCompare(hash[:], s.tokenHash[:]) != 1 {
+	text, bearer := strings.CutPrefix(ctx.Header("Authorization"), "Bearer ")
+	hash := sha256.Sum256([]byte(text))
+	rights := ""
+	for _, t := range s.tokens {
+		if bearer && subtle.ConstantTimeCompare(hash[:], t.hash[:]) == 1 {
+			rights = t.rights
+		}
+	}
+	if rights == "" {
 		huma.WriteErr(s.api, ctx, http.StatusUnauthorized, "wrong or missing token")
+		return
+	}
+	needed := ctx.Operation().Security[0]["token"][0]
+	if !strings.Contains(rights, needed) {
+		huma.WriteErr(s.api, ctx, http.StatusForbidden, "the token has the rights "+rights+", and this needs "+needed)
 		return
 	}
 	next(ctx)
@@ -317,7 +346,16 @@ func (s *server) completeRun(ctx context.Context, in *fileListInput) (*answer[ap
 			return nil, huma.Error409Conflict(f.Path + " is not completely uploaded")
 		}
 	}
-	r, err := s.db.setUploaded(ctx, in.ID)
+	delete(stored, api.RunCopy)
+	bytes, storedBytes := int64(0), int64(0)
+	for path, objects := range stored { // also the files of the pushes before
+		f := storedFile(path, objects)
+		if f.Missing == 0 {
+			bytes += f.Bytes
+			storedBytes += f.StoredBytes
+		}
+	}
+	r, err := s.db.setUploaded(ctx, in.ID, bytes, storedBytes)
 	if err != nil {
 		return nil, apiError(err, runName(in.ID))
 	}

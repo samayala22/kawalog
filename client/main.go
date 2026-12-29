@@ -1,133 +1,83 @@
 // kawalog is the client of the catalog of grids and runs. The server gives it signed URLs, and it moves the files
-// directly to and from S4. The address of the server and the token are in ~/.kawalog/config.json:
-//
-//	{"server": "https://...", "token": "..."}
+// directly to and from S4.
 package main
 
 import (
 	"bufio"
 	"bytes"
 	"encoding/json"
-	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
 
+	"github.com/alecthomas/kong"
+
 	"kawalog/api"
 )
 
-const usage = `kawalog grid ls
-kawalog grid push <file> [-j 32]
-kawalog grid pull <family>/<file> [-o <folder>] [-j 32]    into grids/ of the current repository, or <folder>
-kawalog grid rm <family>/<file> [-yes]
+const description = `Client of the catalog of grids and runs.
 
-kawalog run push <folder> -c <campaign> -l <label> [-flow-from <id>] [-all] [-j 32]
-                                        run it again to resume, or to add files
-kawalog run pull <id> [-only a,b] [-o <folder>] [-j 32]    into run_<id>, or <folder>
-kawalog run ls [-campaign ...] [-grid ...] [-status ...] [-commit ...] [-label ...] [-input <json>] [-incomplete]
-               [-limit 50] [-before <id>]
-kawalog run show <id>
-kawalog run unpushed <folder>           runs below <folder> that are not in the catalog
-kawalog run edit <id> [-c <campaign>] [-l <label>]
-kawalog run rm <id> [-yes]
-`
+The file ~/.kawalog/config.json gives the address of the server and the token:
 
-func main() {
-	err := execute(os.Args[1:])
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "kawalog:", err)
-		os.Exit(1)
-	}
+  {"server": "https://...", "token": "..."}
+
+A token can have the rights to read (r), to read and write (rw), or to read, write and delete (rwd).`
+
+type commands struct {
+	Grid gridCommands `cmd:"" help:"Grids of the catalog."`
+	Run  runCommands  `cmd:"" help:"Runs of the catalog."`
 }
 
-func execute(args []string) error {
-	if len(args) < 2 {
-		fmt.Fprint(os.Stderr, usage)
-		return fmt.Errorf("no command")
-	}
-	rest := args[2:]
-	switch args[0] + " " + args[1] {
-	case "grid ls":
-		return gridLs(rest)
-	case "grid push":
-		return gridPush(rest)
-	case "grid pull":
-		return gridPull(rest)
-	case "grid rm":
-		return gridRm(rest)
-	case "run push":
-		return runPush(rest)
-	case "run pull":
-		return runPull(rest)
-	case "run ls":
-		return runLs(rest)
-	case "run show":
-		return runShow(rest)
-	case "run unpushed":
-		return runUnpushed(rest)
-	case "run edit":
-		return runEdit(rest)
-	case "run rm":
-		return runRm(rest)
-	}
-	fmt.Fprint(os.Stderr, usage)
-	return fmt.Errorf("unknown command %s %s", args[0], args[1])
+type gridCommands struct {
+	Ls   gridLs   `cmd:"" help:"Show all grids."`
+	Push gridPush `cmd:"" help:"Send a grid file to the catalog."`
+	Pull gridPull `cmd:"" help:"Get a grid file from the catalog."`
+	Rm   gridRm   `cmd:"" help:"Delete a grid from the catalog. This needs a token with the rights rwd."`
+}
+
+type runCommands struct {
+	Ls       runLs       `cmd:"" help:"Show the runs, with the latest run first."`
+	Show     runShow     `cmd:"" help:"Show all data of a run and the list of its files, in JSON."`
+	Push     runPush     `cmd:"" help:"Send a run folder to the catalog."`
+	Pull     runPull     `cmd:"" help:"Get the files of a run from the catalog."`
+	Unpushed runUnpushed `cmd:"" help:"Show the runs in a folder that are not in the catalog."`
+	Edit     runEdit     `cmd:"" help:"Change the campaign or the label of a run."`
+	Rm       runRm       `cmd:"" help:"Delete a run from the catalog. This needs a token with the rights rwd."`
+}
+
+func main() {
+	var c commands
+	k := kong.Parse(&c, kong.Name("kawalog"), kong.Description(description), kong.ConfigureHelp(kong.HelpOptions{Compact: true}))
+	k.FatalIfErrorf(k.Run())
 }
 
 // Command line
 
-// newFlags makes the flags of a command. A wrong flag prints them and ends the program.
-func newFlags(name string) *flag.FlagSet {
-	return flag.NewFlagSet("kawalog "+name, flag.ExitOnError)
+// Transfer is the flag of the commands that send or get files.
+type Transfer struct {
+	Workers int `short:"j" default:"32" help:"Number of parallel transfers. A smaller number uses less memory."`
 }
 
-// parseAfter takes the argument that comes before the flags, then the flags.
-func parseAfter(flags *flag.FlagSet, args []string, what string) (string, error) {
-	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		return "", fmt.Errorf("%s: %s comes first", flags.Name(), what)
+// Validate is called by kong. Without workers, nothing would be transferred.
+func (t Transfer) Validate() error {
+	if t.Workers < 1 {
+		return fmt.Errorf("--workers must be 1 or more")
 	}
-	return args[0], parse(flags, args[1:])
-}
-
-func parse(flags *flag.FlagSet, args []string) error {
-	err := flags.Parse(args)
-	if err == nil && flags.NArg() > 0 {
-		err = fmt.Errorf("%s: unexpected argument %s", flags.Name(), flags.Arg(0))
-	}
-	return err
-}
-
-func workersFlag(flags *flag.FlagSet) *int {
-	return flags.Int("j", 32, "number of parallel transfers")
-}
-
-// optionalText is a text flag that remembers whether it was given, even empty.
-type optionalText struct {
-	value *string
-}
-
-func (o *optionalText) String() string {
-	return ""
-}
-
-func (o *optionalText) Set(s string) error {
-	o.value = &s
 	return nil
 }
 
-func parseID(text string) (int64, error) {
-	id, err := strconv.ParseInt(text, 10, 64)
-	if err != nil || id < 1 {
-		return 0, fmt.Errorf("%q is not the number of a run", text)
-	}
-	return id, nil
+// printJSON writes the result of a command for a program.
+func printJSON(v any) error {
+	e := json.NewEncoder(os.Stdout)
+	e.SetIndent("", "  ")
+	e.SetEscapeHTML(false)
+	return e.Encode(v)
 }
 
 // confirm asks before a deletion.
@@ -239,15 +189,18 @@ func callAgain(method, path string, in, out any) error {
 
 // Grids
 
-func gridLs(args []string) error {
-	err := parse(newFlags("grid ls"), args)
+type gridLs struct {
+	JSON bool `help:"Show the result in JSON."`
+}
+
+func (c *gridLs) Run() error {
+	var grids []api.Grid
+	err := callAgain("GET", "/grids", nil, &grids)
 	if err != nil {
 		return err
 	}
-	var grids []api.Grid
-	err = callAgain("GET", "/grids", nil, &grids)
-	if err != nil {
-		return err
+	if c.JSON {
+		return printJSON(grids)
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(w, "NAME\tNODES\tTETS\tSIZE")
@@ -266,22 +219,30 @@ func gridName(path string) (string, error) {
 	return filepath.Base(filepath.Dir(path)) + "/" + filepath.Base(path), nil
 }
 
-func gridPush(args []string) error {
-	flags := newFlags("grid push")
-	workers := workersFlag(flags)
-	path, err := parseAfter(flags, args, "the grid file")
+type gridPush struct {
+	File string `arg:"" help:"Grid file."`
+	JSON bool   `help:"Show the result in JSON."`
+	Transfer
+}
+
+func (*gridPush) Help() string {
+	return `The name of the grid in the catalog is <family>/<file>: the last folder and the file name of its path. The file name must end in .lb8.ugrid, .b8.ugrid or .ugrid.
+
+You cannot replace a grid that is in the catalog.
+
+If the transfer stops, give the same command again. It sends only the missing data.`
+}
+
+func (c *gridPush) Run() error {
+	name, err := gridName(c.File)
 	if err != nil {
 		return err
 	}
-	name, err := gridName(path)
+	nnodes, ntets, err := gridCounts(c.File)
 	if err != nil {
 		return err
 	}
-	nnodes, ntets, err := gridCounts(path)
-	if err != nil {
-		return err
-	}
-	hash, bytes, err := sha256File(path)
+	hash, bytes, err := sha256File(c.File)
 	if err != nil {
 		return err
 	}
@@ -290,7 +251,7 @@ func gridPush(args []string) error {
 	if err != nil {
 		return err
 	}
-	err = upload([]string{path}, []api.UploadPlan{plan}, *workers)
+	err = upload([]string{c.File}, []api.UploadPlan{plan}, c.Workers)
 	if err != nil {
 		return err
 	}
@@ -299,35 +260,45 @@ func gridPush(args []string) error {
 	if err != nil {
 		return err
 	}
+	if c.JSON {
+		return printJSON(row)
+	}
 	fmt.Printf("grid %s: %d nodes, %d tets, %s\n", name, nnodes, ntets, size(bytes))
 	return nil
 }
 
-func gridPull(args []string) error {
-	flags := newFlags("grid pull")
-	folder := flags.String("o", "", "folder that gets <family>/<file>, instead of grids/ of the current repository")
-	workers := workersFlag(flags)
-	name, err := parseAfter(flags, args, "the name of the grid")
-	if err != nil {
-		return err
-	}
-	if *folder == "" {
-		*folder, err = gridsFolder()
+type gridPull struct {
+	Name   string `arg:"" help:"Name of the grid: <family>/<file>."`
+	Output string `short:"o" help:"Folder for <family>/<file>. The default is grids/ of the current git repository."`
+	Transfer
+}
+
+func (*gridPull) Help() string {
+	return `If the transfer stops, give the same command again. It gets only the missing data.
+
+The command keeps a file that is already there and is the same. If that file is different, the command stops.`
+}
+
+func (c *gridPull) Run() error {
+	folder := c.Output
+	var err error
+	if folder == "" {
+		folder, err = gridsFolder()
 		if err != nil {
 			return err
 		}
 	}
 	var g api.GridDownload
-	err = callAgain("GET", "/grids/"+name, nil, &g)
+	err = callAgain("GET", "/grids/"+c.Name, nil, &g)
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(*folder, filepath.FromSlash(g.Name))
+	path := filepath.Join(folder, filepath.FromSlash(g.Name))
 	err = os.MkdirAll(filepath.Dir(path), 0o755)
 	if err != nil {
 		return err
 	}
-	err = download([]string{path}, []api.Download{{Path: g.Name, Bytes: g.Bytes, Pieces: g.Pieces}}, *workers)
+	err = download([]string{path}, []api.Download{{Path: g.Name, Bytes: g.Bytes, Pieces: g.Pieces}}, c.Workers)
 	if err != nil {
 		return err
 	}
@@ -360,27 +331,30 @@ func gridsFolder() (string, error) {
 		}
 		above := filepath.Dir(folder)
 		if above == folder {
-			return "", fmt.Errorf("not in a git repository: use -o <folder>")
+			return "", fmt.Errorf("not in a git repository: use --output <folder>")
 		}
 		folder = above
 	}
 	folder = filepath.Join(folder, "grids")
 	_, err = os.Stat(folder)
 	if err != nil {
-		return "", fmt.Errorf("the current repository has no grids/: use -o <folder>")
+		return "", fmt.Errorf("the current repository has no grids/: use --output <folder>")
 	}
 	return folder, nil
 }
 
-func gridRm(args []string) error {
-	flags := newFlags("grid rm")
-	yes := flags.Bool("yes", false, "do not ask")
-	name, err := parseAfter(flags, args, "the name of the grid")
-	if err != nil {
-		return err
-	}
+type gridRm struct {
+	Name string `arg:"" help:"Name of the grid: <family>/<file>."`
+	Yes  bool   `short:"y" help:"Delete the grid and do not ask."`
+}
+
+func (*gridRm) Help() string {
+	return `You cannot get the file back after this command. If a run uses the grid, the server does not delete it.`
+}
+
+func (c *gridRm) Run() error {
 	var g api.GridDownload
-	err = callAgain("GET", "/grids/"+name, nil, &g)
+	err := callAgain("GET", "/grids/"+c.Name, nil, &g)
 	p, answered := err.(problem)
 	switch {
 	case err == nil:
@@ -390,8 +364,8 @@ func gridRm(args []string) error {
 	default:
 		return err
 	}
-	if !*yes && !confirm("Delete it? There is no way back.") {
+	if !c.Yes && !confirm("Delete it? There is no way back.") {
 		return fmt.Errorf("nothing deleted")
 	}
-	return callAgain("DELETE", "/grids/"+name, nil, nil)
+	return callAgain("DELETE", "/grids/"+c.Name, nil, nil)
 }

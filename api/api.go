@@ -47,7 +47,7 @@ type RunRow struct {
 	FlowFrom   *int64         `json:"flow_from,omitempty" doc:"run whose flow file is the initial condition"`
 	Commit     string         `json:"commit" pattern:"^[0-9a-f]{40}$" doc:"commit of the solver"`
 	Patched    bool           `json:"patched" doc:"the source differed from the commit: build.patch is among the files"`
-	Input      map[string]any `json:"input" doc:"entire input.toml"`
+	Input      map[string]any `json:"input,omitempty" required:"true" doc:"entire input.toml"`
 	Gpu        string         `json:"gpu" doc:"name of the GPU"`
 	Status     string         `json:"status" enum:"converged,max_iterations,stopped" doc:"how the run ended"`
 	StartedAt  time.Time      `json:"started_at" doc:"start of the run"`
@@ -58,7 +58,9 @@ type RunRow struct {
 type Run struct {
 	ID int64 `json:"id" doc:"number of the run"`
 	RunRow
-	Uploaded bool `json:"uploaded" doc:"all files of the first push are in S4"`
+	Uploaded    bool  `json:"uploaded" doc:"all files of the first push are in S4"`
+	Bytes       int64 `json:"bytes" doc:"size of its files after the last finished push"`
+	StoredBytes int64 `json:"stored_bytes" doc:"size of their compressed pieces in S4"`
 }
 
 // RunFiles is a run and its files.
@@ -86,10 +88,10 @@ type File struct {
 
 // StoredFile is a file in S4.
 type StoredFile struct {
-	Path    string `json:"path" doc:"path in the run folder, with /"`
-	Bytes   int64  `json:"bytes" doc:"size of the file"`
-	Stored  int64  `json:"stored" doc:"size of its compressed pieces in S4"`
-	Missing int    `json:"missing,omitempty" doc:"number of pieces that were not uploaded"`
+	Path        string `json:"path" doc:"path in the run folder, with /"`
+	Bytes       int64  `json:"bytes" doc:"size of the file"`
+	StoredBytes int64  `json:"stored_bytes" doc:"size of its compressed pieces in S4"`
+	Missing     int    `json:"missing,omitempty" doc:"number of pieces that were not uploaded"`
 }
 
 // FileList is the list of files to upload to a run.
@@ -111,8 +113,8 @@ type PieceURL struct {
 // PieceDownload is a piece in S4, to download or to compare with a local file.
 type PieceDownload struct {
 	PieceURL
-	Stored int64  `json:"stored" doc:"size of the compressed piece"`
-	MD5    string `json:"md5" doc:"MD5 of the compressed piece"`
+	StoredBytes int64  `json:"stored_bytes" doc:"size of the compressed piece"`
+	MD5         string `json:"md5" doc:"MD5 of the compressed piece"`
 }
 
 // UploadPlan is what is left to upload of a file.

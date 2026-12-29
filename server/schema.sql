@@ -19,7 +19,9 @@ create table run (
     status       text not null check (status in ('converged', 'max_iterations', 'stopped')),
     started_at   timestamptz not null,
     finished_at  timestamptz not null,
-    uploaded     boolean not null default false      -- true when all files of the first push are in S4
+    uploaded     boolean not null default false,     -- true when all files of the first push are in S4
+    bytes        bigint not null default 0,          -- size of its files after the last finished push
+    stored_bytes bigint not null default 0           -- size of their compressed pieces in S4
 );
 create index on run (campaign);
 create index on run (grid);

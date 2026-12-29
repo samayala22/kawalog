@@ -187,7 +187,7 @@ func (s *storage) downloads(ctx context.Context, objects []object) ([]api.PieceD
 		if err != nil {
 			return nil, err
 		}
-		pieces[i] = api.PieceDownload{PieceURL: api.PieceURL{Number: o.number, URL: url}, Stored: o.stored, MD5: o.md5}
+		pieces[i] = api.PieceDownload{PieceURL: api.PieceURL{Number: o.number, URL: url}, StoredBytes: o.stored, MD5: o.md5}
 	}
 	return pieces, nil
 }
@@ -197,7 +197,7 @@ func storedFile(path string, objects []object) api.StoredFile {
 	bytes := objects[0].bytes
 	f := api.StoredFile{Path: path, Bytes: bytes, Missing: api.PieceCount(bytes) - len(objects)}
 	for _, o := range objects {
-		f.Stored += o.stored
+		f.StoredBytes += o.stored
 	}
 	return f
 }

@@ -1,0 +1,304 @@
+package tests
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"kawalog/api"
+)
+
+const metadata = `{"status": "converged", "started_at": "2026-12-27T14:02:11Z", "finished_at": "2026-12-27T15:02:11Z",
+"commit": "b83aea9736797233e59556f5396d750db95a6c95", "patched": false, "gpu": "RTX 4090"}`
+
+const flowFile = "[code_run_control]\nflow_file = \"../case/a_000100.flow\"\n"
+
+func input(grid string) string {
+	return "[project]\nrootname = \"a\"\ngrid_file = \"../grids/" + grid + "\"\n"
+}
+
+// pushGrid pushes a grid of one tetrahedron: 4 nodes, 4 triangles with a tag.
+func (c *client) pushGrid(name string) string {
+	c.t.Helper()
+	var b bytes.Buffer
+	binary.Write(&b, binary.LittleEndian, []int32{4, 4, 0, 1, 0, 0, 0})
+	b.Write(make([]byte, 4*24+4*16+16))
+	c.write("grids/"+name, b.String())
+	g := output[api.Grid](c, "grid", "push", "grids/"+name, "--json")
+	if g.Name != name || g.Nnodes != 4 || g.Ntets != 1 {
+		c.t.Fatalf("%+v", g)
+	}
+	return b.String()
+}
+
+// same compares files of two folders.
+func (c *client) same(original, pulled string, names ...string) {
+	c.t.Helper()
+	for _, name := range names {
+		if c.read(original+"/"+name) != c.read(pulled+"/"+name) {
+			c.t.Fatal("differs:", name)
+		}
+	}
+}
+
+// kill stops a running program, which must not have finished yet.
+func kill(t *testing.T, command *exec.Cmd) {
+	t.Helper()
+	check(t, command.Process.Kill())
+	if command.Wait() == nil {
+		t.Fatal("the program had finished before it was killed")
+	}
+}
+
+// waitForTransfers waits until n transfers have started, so that the ones before are finished with -j 1.
+func (c *client) waitForTransfers(method string, n int) {
+	c.t.Helper()
+	for range 600 {
+		if c.proxy.transfers(method) >= n {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	c.t.Fatal("no transfer after 12 s")
+}
+
+func TestGrid(t *testing.T) {
+	t.Parallel()
+	c := newClient(t)
+	name := "grid/x.lb8.ugrid"
+	content := c.pushGrid(name)
+	c.fail("already in the catalog", "grid", "push", "grids/"+name)
+	c.write("grids/grid/x.b8.ugrid", content)
+	c.fail("UGRID header", "grid", "push", "grids/grid/x.b8.ugrid") // the other byte order
+
+	check(t, os.MkdirAll(filepath.Join(c.folder, ".git"), 0o755)) // pull goes to grids/ of the repository
+	c.write("grids/"+name, "version https://git-lfs.github.com/spec/v1\n")
+	c.run("grid", "pull", name)
+	if c.read("grids/"+name) != content {
+		t.Fatal("the pulled grid differs")
+	}
+	c.write("grids/"+name, "mine")
+	c.fail("never replaced", "grid", "pull", name)
+
+	c.fail("nothing deleted", "grid", "rm", name) // no answer to the question
+	c.run("grid", "rm", name, "--yes")
+	c.fail("not in the catalog", "grid", "pull", name, "-o", "copy")
+}
+
+// The life of a run whose push and pull are killed on the way.
+func TestRun(t *testing.T) {
+	t.Parallel()
+	c := newClient(t)
+	c.useToken("rw") // enough for all but the deletions
+	grid := "run/x.lb8.ugrid"
+	random := make([]byte, 2*api.PieceSize)
+	rand.Read(random)
+	c.write("case/a_volume.szplt", string(random)+strings.Repeat("kawa", api.PieceSize/4+1000)) // the end can be compressed
+	c.write("case/history.csv", "")
+	c.write("case/input.toml", input(grid))
+	c.write("case/notes/drag + lift é.md", "not from kawa")
+	names := []string{"a_volume.szplt", "history.csv", "input.toml", "metadata.json"}
+	const pieces = 7 // of these files
+
+	c.fail("has failed or has not ended", "run", "push", "case", "-c", "run", "-l", "first")
+	c.write("case/metadata.json", metadata)
+	c.fail("push it first", "run", "push", "case", "-c", "run", "-l", "first")
+	c.pushGrid(grid)
+
+	// Push
+	c.proxy.expect(nil)
+	push := c.command("run", "push", "case", "-c", "run", "-l", "first", "-j", "1")
+	check(t, push.Start())
+	c.waitForTransfers("PUT", 2)
+	kill(t, push)
+	if s := c.run("run", "unpushed", "."); !strings.Contains(s, "not finished") {
+		t.Fatal(s)
+	}
+	c.proxy.expect(nil)
+	r := output[api.Run](c, "run", "push", "--json", "case")
+	if c.proxy.transfers("PUT") != pieces-1 {
+		t.Fatal(c.proxy.transfers("PUT"), "pieces sent again")
+	}
+	if !r.Uploaded || r.Grid != grid || r.Status != "converged" || r.Bytes < 3*api.PieceSize || r.StoredBytes > 2*api.PieceSize+100000 {
+		t.Fatalf("%+v", r)
+	}
+	if s := c.run("run", "unpushed", "."); s != "" {
+		t.Fatal(s)
+	}
+	id := fmt.Sprint(r.ID)
+
+	// Pull
+	c.proxy.expect(nil)
+	pull := c.command("run", "pull", id, "-o", "copy", "-j", "1")
+	check(t, pull.Start())
+	c.waitForTransfers("GET", 2)
+	kill(t, pull)
+	if exists(filepath.Join(c.folder, "copy", "a_volume.szplt")) {
+		t.Fatal("an incomplete file has its final name")
+	}
+	c.proxy.expect(nil)
+	c.run("run", "pull", id, "-o", "copy")
+	if c.proxy.transfers("GET") != pieces-2 { // without the empty file either: nothing to fetch
+		t.Fatal(c.proxy.transfers("GET"), "pieces fetched again")
+	}
+	c.same("case", "copy", names...)
+
+	// More files, and a changed one
+	c.run("run", "push", "case", "--all")
+	c.run("run", "pull", id, "--only", "notes/drag + lift é.md")
+	c.same("case", "run_"+id, "notes/drag + lift é.md")
+	c.write("case/metadata.json", strings.Replace(metadata, "4090", "5090", 1))
+	c.fail("the local file differs", "run", "push", "case")
+
+	// A run that starts from its flow file
+	c.write("second/metadata.json", metadata)
+	c.write("second/input.toml", input(grid)+flowFile)
+	c.fail("give its run with --flow-from", "run", "push", "second", "-c", "run", "-l", "second")
+	second := fmt.Sprint(output[api.Run](c, "run", "push", "second", "-c", "run", "-l", "second", "--flow-from", id, "--json").ID)
+	c.run("run", "edit", second, "-l", "edited")
+	runs := output[[]api.Run](c, "run", "ls", "-c", "run", "--input", `{"code_run_control": {}}`, "--json")
+	if len(runs) != 1 || runs[0].Label != "edited" || fmt.Sprint(*runs[0].FlowFrom) != id {
+		t.Fatalf("%+v", runs)
+	}
+
+	// Deletion
+	c.fail("has the rights rw, and this needs d", "run", "rm", second, "--yes")
+	c.useToken("rwd")
+	c.fail("gave its flow file to another run", "run", "rm", id, "--yes")
+	c.fail("is used by a run", "grid", "rm", grid, "--yes")
+	c.run("run", "rm", second, "--yes")
+	if n := len(output[api.RunFiles](c, "run", "show", id).Files); n != len(names)+1 {
+		t.Fatal(n, "files left in the other run")
+	}
+	c.run("run", "rm", id, "--yes")
+	c.run("grid", "rm", grid, "--yes")
+}
+
+// Transfers that fail on the way are tried again.
+func TestFaults(t *testing.T) {
+	t.Parallel()
+	c := newClient(t)
+	c.pushGrid("faults/x.lb8.ugrid")
+	c.write("case/metadata.json", metadata)
+	c.write("case/input.toml", input("faults/x.lb8.ugrid"))
+	c.write("case/history.csv", strings.Repeat("1.0,2.0\n", 1000))
+	c.proxy.expect(map[string][]string{"PUT": {"cut", "503", "lost", "cut", "lost"}, "GET": {"lost", "503", "corrupt", "lost", "corrupt"}})
+	id := fmt.Sprint(output[api.Run](c, "run", "push", "case", "-c", "faults", "-l", "x", "--json").ID)
+	c.run("run", "pull", id, "-o", "copy")
+	c.same("case", "copy", "metadata.json", "input.toml", "history.csv")
+	if c.proxy.transfers("PUT") < 6 || c.proxy.transfers("GET") != 3+5 {
+		t.Fatal("not all faults happened")
+	}
+	c.run("run", "rm", id, "--yes")
+	c.run("grid", "rm", "faults/x.lb8.ugrid", "--yes")
+}
+
+// Each operation with each token.
+func TestTokens(t *testing.T) {
+	t.Parallel()
+	requests := [][3]string{ // method, path, right that it needs
+		{"GET", "/grids", "r"}, {"GET", "/grids/a/b.ugrid", "r"}, {"POST", "/grid-uploads", "w"}, {"POST", "/grids", "w"},
+		{"DELETE", "/grids/a/b.ugrid", "d"}, {"GET", "/runs", "r"}, {"GET", "/runs/999999", "r"},
+		{"POST", "/runs", "w"}, {"POST", "/runs/999999/uploads", "w"}, {"POST", "/runs/999999/complete", "w"},
+		{"POST", "/runs/999999/downloads", "r"}, {"PATCH", "/runs/999999", "w"}, {"DELETE", "/runs/999999", "d"},
+	}
+	for _, r := range requests {
+		if status, _ := request(t, "wrong", r[0], r[1], nil); status != 401 {
+			t.Fatalf("%v with a wrong token: status %d", r, status)
+		}
+		for rights, token := range tokens {
+			status, _ := request(t, token, r[0], r[1], struct{}{}) // 404 or 422 when it is allowed
+			if (status == 403) == strings.Contains(rights, r[2]) || status == 401 || status >= 500 {
+				t.Fatalf("%v with the rights %s: status %d", r, rights, status)
+			}
+		}
+	}
+	_, text := request(t, "", "GET", "/openapi.json", nil)
+	var description struct{ Paths map[string]map[string]any }
+	check(t, json.Unmarshal(text, &description))
+	operations := 0
+	for _, methods := range description.Paths {
+		operations += len(methods)
+	}
+	if operations != len(requests) {
+		t.Fatalf("%d operations, %d tested", operations, len(requests))
+	}
+}
+
+// Names and paths that would leave their place in S4. The client never sends them.
+func TestRefusedPaths(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"x.ugrid", "../x.ugrid", "a/../x.ugrid", "a/..", "/a/x.ugrid", "a\\x.ugrid", "a/x.su2"} {
+		if status, _ := request(t, tokens["rwd"], "POST", "/grid-uploads", api.GridUpload{Name: name, Bytes: 5}); status != 422 {
+			t.Fatalf("%q: status %d", name, status)
+		}
+	}
+	for _, path := range []string{"", "../x", "/x", "a/../x", "a//b", "a\\b", "C:/x", "a\x00b", "run.json", "x.parts/5/00001.zst"} {
+		files := api.FileList{Files: []api.File{{Path: path, Bytes: 1}}}
+		if status, _ := request(t, tokens["rwd"], "POST", "/runs/999999/uploads", files); status != 422 {
+			t.Fatalf("%q: status %d", path, status)
+		}
+	}
+}
+
+// inContainer runs a command in the container of Postgres and returns its output.
+func inContainer(t *testing.T, stdin []byte, args ...string) []byte {
+	t.Helper()
+	all := []string{"exec", "-i", "-e", "PGPORT=5432"}
+	for _, name := range []string{"PGHOST", "PGUSER", "PGPASSWORD", "PGDATABASE", "S4_ENDPOINT", "S4_BUCKET", "S4_ACCESS_KEY",
+		"S4_SECRET_KEY", "S4_PREFIX"} {
+		all = append(all, "-e", name) // docker takes the value from its own environment
+	}
+	command := exec.Command("docker", append(append(all, container), args...)...)
+	command.Env = serverEnv
+	command.Stdin = bytes.NewReader(stdin)
+	var messages bytes.Buffer
+	command.Stderr = &messages
+	text, err := command.Output()
+	if err != nil {
+		t.Fatalf("%v: %v\n%s", args, err, messages.String())
+	}
+	return text
+}
+
+// kawalogd makes a backup in the container, which has pg_dump. Restored in another database, it gives the same rows.
+func TestBackup(t *testing.T) { // not parallel: the rows must not change
+	build := exec.Command("go", "build", "-o", program("linux"), "../server")
+	build.Env = append(os.Environ(), "GOOS=linux", "CGO_ENABLED=0")
+	text, err := build.CombinedOutput()
+	if err == nil {
+		text, err = exec.Command("docker", "cp", program("linux"), container+":/tmp/kawalogd").CombinedOutput()
+	}
+	if err != nil {
+		t.Fatal(string(text))
+	}
+	c := newClient(t)
+	c.pushGrid("backup/x.lb8.ugrid")
+	c.write("case/metadata.json", metadata)
+	c.write("case/input.toml", input("backup/x.lb8.ugrid"))
+	id := fmt.Sprint(output[api.Run](c, "run", "push", "case", "-c", "backup", "-l", "saved", "--json").ID)
+
+	inContainer(t, nil, "/tmp/kawalogd", "backup")
+	keys, err := objects("backups/")
+	if err != nil || len(keys) != 1 {
+		t.Fatal(err, keys)
+	}
+	inContainer(t, nil, "psql", "-c", "drop database if exists kawalog_restored", "-c", "create database kawalog_restored")
+	inContainer(t, object(t, keys[0]), "pg_restore", "--exit-on-error", "--dbname=kawalog_restored")
+	rows := "select json_agg(grid order by name)::text || (select json_agg(run order by id)::text from run) from grid"
+	before := inContainer(t, nil, "psql", "-Atc", rows)
+	after := inContainer(t, nil, "psql", "-Atd", "kawalog_restored", "-c", rows)
+	if !bytes.Contains(before, []byte("saved")) || !bytes.Equal(before, after) {
+		t.Fatalf("%s\n%s", before, after)
+	}
+	c.run("run", "rm", id, "--yes")
+	c.run("grid", "rm", "backup/x.lb8.ugrid", "--yes")
+}

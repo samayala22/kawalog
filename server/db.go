@@ -22,7 +22,7 @@ var schema string
 
 const gridColumns = "name, sha256, bytes, nnodes, ntets"
 const runColumns = "id, campaign, label, grid, flow_from, commit, patched, input, gpu, status, " +
-	"started_at, finished_at, uploaded"
+	"started_at, finished_at, uploaded, bytes, stored_bytes"
 
 type database struct {
 	pool *pgxpool.Pool
@@ -142,9 +142,10 @@ func (d *database) editRun(ctx context.Context, id int64, e api.RunEdit) (api.Ru
 	return pgx.CollectExactlyOneRow(rows, pgx.RowToStructByName[api.Run])
 }
 
-// setUploaded returns pgx.ErrNoRows if there is no such run.
-func (d *database) setUploaded(ctx context.Context, id int64) (api.Run, error) {
-	rows, _ := d.pool.Query(ctx, "update run set uploaded = true where id = $1 returning "+runColumns, id)
+// setUploaded records a finished push and the size of all files of the run. It returns pgx.ErrNoRows if there is no such run.
+func (d *database) setUploaded(ctx context.Context, id, bytes, storedBytes int64) (api.Run, error) {
+	rows, _ := d.pool.Query(ctx, "update run set uploaded = true, bytes = $2, stored_bytes = $3 "+
+		"where id = $1 returning "+runColumns, id, bytes, storedBytes)
 	return pgx.CollectExactlyOneRow(rows, pgx.RowToStructByName[api.Run])
 }
 

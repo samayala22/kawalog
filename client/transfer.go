@@ -47,11 +47,11 @@ type worker struct {
 // tries is the number of times that a piece is sent or fetched before giving up.
 const tries = 6
 
-// retryDelay is the pause after the first failure of a piece, doubled after each other one. Shorter in the tests.
-var retryDelay = time.Second
+// retryDelay is the pause after the first failure of a piece, doubled after each other one.
+const retryDelay = time.Second
 
-// stallTime is how long a transfer may stay without any progress before it is tried again. Shorter in the tests.
-var stallTime = 2 * time.Minute
+// stallTime is how long a transfer may stay without any progress before it is tried again.
+const stallTime = 2 * time.Minute
 
 // moved counts the compressed bytes sent or received by all workers, for the rate. Failed tries are taken back.
 var moved atomic.Int64
@@ -554,5 +554,6 @@ func makePartFile(path string, bytes int64) error {
 		return err
 	}
 	defer f.Close()
+	makeSparse(f)
 	return f.Truncate(bytes)
 }
