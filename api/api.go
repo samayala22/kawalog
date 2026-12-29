@@ -1,0 +1,184 @@
+// Package api holds what the server and the client share: the request and response types, the names and sizes of the
+// pieces of a file, and the check of the file paths. The tags pattern, enum, minLength... are read by Huma on the
+// server, for the checks of the requests and the OpenAPI description.
+package api
+
+import (
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// PieceSize is the size of all pieces of a file but the last one, before compression. Each piece is one object in S4,
+// compressed on its own with zstd.
+const PieceSize = 64 << 20
+
+// RunCopy is the name of the copy of the row that the server keeps among the files of a run, not compressed.
+const RunCopy = "run.json"
+
+// Grid is a row of the table grid.
+type Grid struct {
+	Name   string `json:"name" pattern:"^[A-Za-z0-9_-]+/[A-Za-z0-9_-][A-Za-z0-9._-]*\\.ugrid$" doc:"<family>/<file>"`
+	Sha256 string `json:"sha256" pattern:"^[0-9a-f]{64}$" doc:"SHA-256 of the file"`
+	Bytes  int64  `json:"bytes" minimum:"1" maximum:"1099511627776" doc:"size of the file"`
+	Nnodes int64  `json:"nnodes" minimum:"0" doc:"number of nodes"`
+	Ntets  int64  `json:"ntets" minimum:"0" doc:"number of tetrahedra"`
+}
+
+// GridDownload is a grid and the pieces of its file.
+type GridDownload struct {
+	Grid
+	Pieces []PieceDownload `json:"pieces" doc:"all pieces, in order"`
+}
+
+// GridUpload is the request to upload a grid.
+type GridUpload struct {
+	Name  string `json:"name" pattern:"^[A-Za-z0-9_-]+/[A-Za-z0-9_-][A-Za-z0-9._-]*\\.ugrid$" doc:"<family>/<file>"`
+	Bytes int64  `json:"bytes" minimum:"1" maximum:"1099511627776" doc:"size of the file"`
+}
+
+// RunRow is the part of a run given by the client.
+type RunRow struct {
+	Campaign   string         `json:"campaign" minLength:"1" doc:"set of runs it belongs to"`
+	Label      string         `json:"label" minLength:"1" doc:"what makes this run different from the others"`
+	Grid       string         `json:"grid" doc:"name of its grid"`
+	FlowFrom   *int64         `json:"flow_from,omitempty" doc:"run whose flow file is the initial condition"`
+	Commit     string         `json:"commit" pattern:"^[0-9a-f]{40}$" doc:"commit of the solver"`
+	Patched    bool           `json:"patched" doc:"the source differed from the commit: build.patch is among the files"`
+	Input      map[string]any `json:"input" doc:"entire input.toml"`
+	Gpu        string         `json:"gpu" doc:"name of the GPU"`
+	Status     string         `json:"status" enum:"converged,max_iterations,stopped" doc:"how the run ended"`
+	StartedAt  time.Time      `json:"started_at" doc:"start of the run"`
+	FinishedAt time.Time      `json:"finished_at" doc:"end of the run"`
+}
+
+// Run is a row of the table run.
+type Run struct {
+	ID int64 `json:"id" doc:"number of the run"`
+	RunRow
+	Uploaded bool `json:"uploaded" doc:"all files of the first push are in S4"`
+}
+
+// RunFiles is a run and its files.
+type RunFiles struct {
+	Run
+	Files []StoredFile `json:"files" doc:"files in S4"`
+}
+
+// RunID is the answer to a new run.
+type RunID struct {
+	ID int64 `json:"id" doc:"number of the run"`
+}
+
+// RunEdit is a change of a run. Absent fields are kept.
+type RunEdit struct {
+	Campaign *string `json:"campaign,omitempty" minLength:"1" doc:"set of runs it belongs to"`
+	Label    *string `json:"label,omitempty" minLength:"1" doc:"what makes this run different from the others"`
+}
+
+// File is a file to upload.
+type File struct {
+	Path  string `json:"path" doc:"path in the run folder, with /"`
+	Bytes int64  `json:"bytes" minimum:"0" maximum:"1099511627776" doc:"size of the file"`
+}
+
+// StoredFile is a file in S4.
+type StoredFile struct {
+	Path    string `json:"path" doc:"path in the run folder, with /"`
+	Bytes   int64  `json:"bytes" doc:"size of the file"`
+	Stored  int64  `json:"stored" doc:"size of its compressed pieces in S4"`
+	Missing int    `json:"missing,omitempty" doc:"number of pieces that were not uploaded"`
+}
+
+// FileList is the list of files to upload to a run.
+type FileList struct {
+	Files []File `json:"files" minItems:"1" nullable:"false" doc:"files to upload"`
+}
+
+// PathList is the list of files to download from a run.
+type PathList struct {
+	Paths []string `json:"paths" minItems:"1" nullable:"false" doc:"paths of the files to download"`
+}
+
+// PieceURL is the signed URL of a piece.
+type PieceURL struct {
+	Number int    `json:"number" doc:"number of the piece, from 1"`
+	URL    string `json:"url" doc:"signed URL, valid 24 h"`
+}
+
+// PieceDownload is a piece in S4, to download or to compare with a local file.
+type PieceDownload struct {
+	PieceURL
+	Stored int64  `json:"stored" doc:"size of the compressed piece"`
+	MD5    string `json:"md5" doc:"MD5 of the compressed piece"`
+}
+
+// UploadPlan is what is left to upload of a file.
+type UploadPlan struct {
+	Path    string          `json:"path" doc:"path of the file as in the request"`
+	Bytes   int64           `json:"bytes" doc:"size of the file"`
+	Missing []PieceURL      `json:"missing" doc:"pieces to upload; empty when the file is complete"`
+	Present []PieceDownload `json:"present" doc:"pieces in S4, to check that they belong to the same file"`
+}
+
+// Download is a file to download.
+type Download struct {
+	Path   string          `json:"path" doc:"path of the file as in the request"`
+	Bytes  int64           `json:"bytes" doc:"size of the file"`
+	Pieces []PieceDownload `json:"pieces" doc:"all pieces, in order"`
+}
+
+// PieceCount is the number of pieces of a file. An empty file has one piece.
+func PieceCount(bytes int64) int {
+	return int(max(1, (bytes+PieceSize-1)/PieceSize))
+}
+
+// PieceBytes is the size of a piece before compression, numbered from 1.
+func PieceBytes(bytes int64, number int) int64 {
+	return min(PieceSize, bytes-int64(number-1)*PieceSize)
+}
+
+// PieceName is the name of the object that holds a piece of a file of this size. The size is in the name since that of
+// the object is the compressed one: the listing of S4 is then enough to tell whether a file is complete.
+func PieceName(path string, bytes int64, number int) string {
+	return fmt.Sprintf("%s.parts/%d/%05d.zst", path, bytes, number)
+}
+
+var pieceName = regexp.MustCompile(`^(.+)\.parts/(\d{1,13})/(\d{5})\.zst$`)
+
+// ParsePieceName is the inverse of PieceName. The number is 0 for an object that is not a piece.
+func ParsePieceName(name string) (path string, bytes int64, number int) {
+	m := pieceName.FindStringSubmatch(name)
+	if m == nil {
+		return name, 0, 0
+	}
+	bytes, _ = strconv.ParseInt(m[2], 10, 64)
+	number, _ = strconv.Atoi(m[3])
+	return m[1], bytes, number
+}
+
+// CheckPath checks the path of a file of a run: relative, with /, and not to be confused with the names used in S4.
+func CheckPath(path string) error {
+	if len(path) > 500 {
+		return fmt.Errorf("path longer than 500 bytes")
+	}
+	if path == RunCopy {
+		return fmt.Errorf("%s is written by the server", RunCopy)
+	}
+	for _, c := range path {
+		if c < ' ' || c == 0x7f || c == '\\' || c == ':' || c == '\ufffd' {
+			return fmt.Errorf("path %q: character %q is not allowed", path, c)
+		}
+	}
+	for _, part := range strings.Split(path, "/") {
+		if part == "" || part == "." || part == ".." {
+			return fmt.Errorf("path %q must be relative, without empty, . or .. parts", path)
+		}
+		if strings.HasSuffix(part, ".parts") {
+			return fmt.Errorf("path %q: names ending in .parts are used for the pieces of the files", path)
+		}
+	}
+	return nil
+}

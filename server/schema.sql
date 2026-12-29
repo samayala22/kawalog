@@ -1,0 +1,25 @@
+create table grid (
+    name   text primary key check (name ~ '^[A-Za-z0-9_-]+/[A-Za-z0-9_-][A-Za-z0-9._-]*\.ugrid$'), -- <family>/<file>
+    sha256 text not null check (sha256 ~ '^[0-9a-f]{64}$'),
+    bytes  bigint not null check (bytes > 0),
+    nnodes bigint not null,
+    ntets  bigint not null
+);
+
+create table run (
+    id           bigint generated always as identity primary key,
+    campaign     text not null check (campaign <> ''),
+    label        text not null check (label <> ''),  -- what makes this run different from the others
+    grid         text not null references grid(name),
+    flow_from    bigint references run(id),          -- run whose flow file is the initial condition
+    commit       text not null check (commit ~ '^[0-9a-f]{40}$'),
+    patched      boolean not null,                   -- true: build.patch is among the files
+    input        jsonb not null,                     -- entire input.toml
+    gpu          text not null,
+    status       text not null check (status in ('converged', 'max_iterations', 'stopped')),
+    started_at   timestamptz not null,
+    finished_at  timestamptz not null,
+    uploaded     boolean not null default false      -- true when all files of the first push are in S4
+);
+create index on run (campaign);
+create index on run (grid);
