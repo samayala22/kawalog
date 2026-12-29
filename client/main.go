@@ -1,4 +1,4 @@
-// kawalog is the client of the catalog of grids and runs. The server gives it signed URLs, and it moves the files
+// kawalog is the client of the catalog of grids and cases. The server gives it signed URLs, and it moves the files
 // directly to and from S4.
 package main
 
@@ -21,7 +21,7 @@ import (
 	"kawalog/api"
 )
 
-const description = `Client of the catalog of grids and runs.
+const description = `Client of the catalog of grids and cases.
 
 The file ~/.kawalog/config.json gives the address of the server and the token:
 
@@ -35,7 +35,7 @@ type commands struct {
 	Server string       `env:"KAWALOG_SERVER" help:"Address of the server. Overrides ~/.kawalog/config.json."`
 	Token  string       `env:"KAWALOG_TOKEN" help:"Bearer token. Overrides ~/.kawalog/config.json."`
 	Grid   gridCommands `cmd:"" help:"Grids of the catalog."`
-	Run    runCommands  `cmd:"" help:"Runs of the catalog."`
+	Case   caseCommands `cmd:"" help:"Cases of the catalog. A case is one input solved once by kawa, with its solution."`
 }
 
 type gridCommands struct {
@@ -45,15 +45,15 @@ type gridCommands struct {
 	Rm   gridRm   `cmd:"" help:"Delete a grid from the catalog. This needs a token with the rights rwd."`
 }
 
-type runCommands struct {
-	Ls       runLs       `cmd:"" help:"Show the runs, with the latest run first."`
-	Show     runShow     `cmd:"" help:"Show all data of a run and the list of its files, in JSON."`
-	Cat      runCat      `cmd:"" help:"Write a text file of a run to standard output."`
-	Push     runPush     `cmd:"" help:"Send a run folder to the catalog."`
-	Pull     runPull     `cmd:"" help:"Get the files of a run from the catalog."`
-	Unpushed runUnpushed `cmd:"" help:"Show the runs in a folder that are not in the catalog."`
-	Edit     runEdit     `cmd:"" help:"Change the campaign or the label of a run."`
-	Rm       runRm       `cmd:"" help:"Delete a run from the catalog. This needs a token with the rights rwd."`
+type caseCommands struct {
+	Ls       caseLs       `cmd:"" help:"Show the cases, with the latest case first."`
+	Show     caseShow     `cmd:"" help:"Show all data of a case and the list of its files, in JSON."`
+	Cat      caseCat      `cmd:"" help:"Write a text file of a case to standard output."`
+	Push     casePush     `cmd:"" help:"Send a case folder to the catalog."`
+	Pull     casePull     `cmd:"" help:"Get the files of a case from the catalog."`
+	Unpushed caseUnpushed `cmd:"" help:"Show the cases in a folder that are not in the catalog."`
+	Edit     caseEdit     `cmd:"" help:"Change the campaign or the label of a case."`
+	Rm       caseRm       `cmd:"" help:"Delete a case from the catalog. This needs a token with the rights rwd."`
 }
 
 func main() {
@@ -399,7 +399,7 @@ type gridRm struct {
 }
 
 func (*gridRm) Help() string {
-	return `You cannot get the file back after this command. If a run uses the grid, the server does not delete it.`
+	return `You cannot get the file back after this command. If a case uses the grid, the server does not delete it.`
 }
 
 func (c *gridRm) Run() error {

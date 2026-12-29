@@ -39,8 +39,8 @@ type token struct {
 
 const gridDir = "grids/"
 
-func runDir(id int64) string {
-	return fmt.Sprintf("runs/%d/", id)
+func caseDir(id int64) string {
+	return fmt.Sprintf("cases/%d/", id)
 }
 
 // answer is a response with a JSON body.
@@ -58,9 +58,9 @@ func (p *GridPath) name() string {
 	return p.Family + "/" + p.File
 }
 
-// RunPath is the number of a run in a URL.
-type RunPath struct {
-	ID int64 `path:"id" minimum:"1" doc:"number of the run"`
+// CasePath is the number of a case in a URL.
+type CasePath struct {
+	ID int64 `path:"id" minimum:"1" doc:"number of the case"`
 }
 
 type gridUploadInput struct {
@@ -71,22 +71,22 @@ type gridInput struct {
 	Body api.Grid
 }
 
-type runInput struct {
-	Body api.RunRow
+type caseInput struct {
+	Body api.CaseRow
 }
 
-type runEditInput struct {
-	RunPath
-	Body api.RunEdit
+type caseEditInput struct {
+	CasePath
+	Body api.CaseEdit
 }
 
 type fileListInput struct {
-	RunPath
+	CasePath
 	Body api.FileList
 }
 
 type pathListInput struct {
-	RunPath
+	CasePath
 	Body api.PathList
 }
 
@@ -104,14 +104,14 @@ func newHandler(s *server) http.Handler {
 	huma.Post(s.api, "/grid-uploads", s.uploadGrid, writes)
 	huma.Post(s.api, "/grids", s.addGrid, writes)
 	huma.Delete(s.api, "/grids/{family}/{file}", s.deleteGrid, deletes)
-	huma.Get(s.api, "/runs", s.listRuns, reads)
-	huma.Get(s.api, "/runs/{id}", s.getRun, reads)
-	huma.Post(s.api, "/runs", s.addRun, writes)
-	huma.Post(s.api, "/runs/{id}/uploads", s.uploadRun, writes)
-	huma.Post(s.api, "/runs/{id}/complete", s.completeRun, writes)
-	huma.Post(s.api, "/runs/{id}/downloads", s.downloadRun, reads)
-	huma.Patch(s.api, "/runs/{id}", s.editRun, writes)
-	huma.Delete(s.api, "/runs/{id}", s.deleteRun, deletes)
+	huma.Get(s.api, "/cases", s.listCases, reads)
+	huma.Get(s.api, "/cases/{id}", s.getCase, reads)
+	huma.Post(s.api, "/cases", s.addCase, writes)
+	huma.Post(s.api, "/cases/{id}/uploads", s.uploadCase, writes)
+	huma.Post(s.api, "/cases/{id}/complete", s.completeCase, writes)
+	huma.Post(s.api, "/cases/{id}/downloads", s.downloadCase, reads)
+	huma.Patch(s.api, "/cases/{id}", s.editCase, writes)
+	huma.Delete(s.api, "/cases/{id}", s.deleteCase, deletes)
 	return mux
 }
 
@@ -166,8 +166,8 @@ func apiError(err error, what string) error {
 	return err
 }
 
-func runName(id int64) string {
-	return fmt.Sprintf("run %d", id)
+func caseName(id int64) string {
+	return fmt.Sprintf("case %d", id)
 }
 
 // Grids
@@ -281,7 +281,7 @@ func (s *server) deleteGrid(ctx context.Context, in *GridPath) (*struct{}, error
 	name := in.name()
 	found, err := s.db.deleteGrid(ctx, name)
 	if foreignKey(err) {
-		return nil, huma.Error409Conflict("grid " + name + " is used by a run")
+		return nil, huma.Error409Conflict("grid " + name + " is used by a case")
 	}
 	if err != nil {
 		return nil, err
@@ -297,50 +297,50 @@ func (s *server) deleteGrid(ctx context.Context, in *GridPath) (*struct{}, error
 	return nil, s.s4.remove(ctx, objects)
 }
 
-// Runs
+// Cases
 
-func (s *server) listRuns(ctx context.Context, in *runFilter) (*answer[[]api.Run], error) {
+func (s *server) listCases(ctx context.Context, in *caseFilter) (*answer[[]api.Case], error) {
 	if in.Input != "" && !json.Valid([]byte(in.Input)) {
 		return nil, huma.Error422UnprocessableEntity("validation failed",
 			&huma.ErrorDetail{Location: "query.input", Message: "not valid JSON", Value: in.Input})
 	}
-	runs, err := s.db.runs(ctx, *in)
+	cases, err := s.db.cases(ctx, *in)
 	if err != nil {
-		return nil, apiError(err, "run")
+		return nil, apiError(err, "case")
 	}
-	return &answer[[]api.Run]{runs}, nil
+	return &answer[[]api.Case]{cases}, nil
 }
 
-func (s *server) getRun(ctx context.Context, in *RunPath) (*answer[api.RunFiles], error) {
-	r, err := s.db.run(ctx, in.ID)
+func (s *server) getCase(ctx context.Context, in *CasePath) (*answer[api.CaseFiles], error) {
+	r, err := s.db.caseByID(ctx, in.ID)
 	if err != nil {
-		return nil, apiError(err, runName(in.ID))
+		return nil, apiError(err, caseName(in.ID))
 	}
-	stored, err := s.s4.list(ctx, runDir(in.ID), "")
+	stored, err := s.s4.list(ctx, caseDir(in.ID), "")
 	if err != nil {
 		return nil, err
 	}
-	delete(stored, api.RunCopy)
+	delete(stored, api.CaseCopy)
 	files := []api.StoredFile{}
 	for _, path := range slices.Sorted(maps.Keys(stored)) {
 		files = append(files, storedFile(path, stored[path]))
 	}
-	return &answer[api.RunFiles]{api.RunFiles{Run: r, Files: files}}, nil
+	return &answer[api.CaseFiles]{api.CaseFiles{Case: r, Files: files}}, nil
 }
 
-func (s *server) addRun(ctx context.Context, in *runInput) (*answer[api.RunID], error) {
-	id, err := s.db.insertRun(ctx, in.Body)
+func (s *server) addCase(ctx context.Context, in *caseInput) (*answer[api.CaseID], error) {
+	id, err := s.db.insertCase(ctx, in.Body)
 	if foreignKey(err) {
 		return nil, huma.Error422UnprocessableEntity("grid or flow_from is not in the catalog")
 	}
 	if err != nil {
-		return nil, apiError(err, "run")
+		return nil, apiError(err, "case")
 	}
-	return &answer[api.RunID]{api.RunID{ID: id}}, nil
+	return &answer[api.CaseID]{api.CaseID{ID: id}}, nil
 }
 
-// storedRunFiles checks a list of files to upload and returns the objects that S4 has already.
-func (s *server) storedRunFiles(ctx context.Context, id int64, files []api.File) (map[string][]object, error) {
+// storedCaseFiles checks a list of files to upload and returns the objects that S4 has already.
+func (s *server) storedCaseFiles(ctx context.Context, id int64, files []api.File) (map[string][]object, error) {
 	for i, f := range files {
 		err := api.CheckPath(f.Path)
 		if err != nil {
@@ -348,30 +348,30 @@ func (s *server) storedRunFiles(ctx context.Context, id int64, files []api.File)
 				&huma.ErrorDetail{Location: fmt.Sprintf("body.files[%d].path", i), Message: err.Error(), Value: f.Path})
 		}
 	}
-	_, err := s.db.run(ctx, id)
+	_, err := s.db.caseByID(ctx, id)
 	if err != nil {
-		return nil, apiError(err, runName(id))
+		return nil, apiError(err, caseName(id))
 	}
-	stored, err := s.s4.list(ctx, runDir(id), "")
+	stored, err := s.s4.list(ctx, caseDir(id), "")
 	if err != nil {
 		return nil, err
 	}
 	for _, f := range files {
 		if !sameFile(stored[f.Path], f.Bytes) {
-			return nil, huma.Error409Conflict(fmt.Sprintf("%s has another %s; files are never replaced", runName(id), f.Path))
+			return nil, huma.Error409Conflict(fmt.Sprintf("%s has another %s; files are never replaced", caseName(id), f.Path))
 		}
 	}
 	return stored, nil
 }
 
-func (s *server) uploadRun(ctx context.Context, in *fileListInput) (*answer[[]api.UploadPlan], error) {
-	stored, err := s.storedRunFiles(ctx, in.ID, in.Body.Files)
+func (s *server) uploadCase(ctx context.Context, in *fileListInput) (*answer[[]api.UploadPlan], error) {
+	stored, err := s.storedCaseFiles(ctx, in.ID, in.Body.Files)
 	if err != nil {
 		return nil, err
 	}
 	plans := make([]api.UploadPlan, len(in.Body.Files))
 	for i, f := range in.Body.Files {
-		plans[i], err = s.s4.uploadPlan(ctx, runDir(in.ID), f, stored[f.Path])
+		plans[i], err = s.s4.uploadPlan(ctx, caseDir(in.ID), f, stored[f.Path])
 		if err != nil {
 			return nil, err
 		}
@@ -379,8 +379,8 @@ func (s *server) uploadRun(ctx context.Context, in *fileListInput) (*answer[[]ap
 	return &answer[[]api.UploadPlan]{plans}, nil
 }
 
-func (s *server) completeRun(ctx context.Context, in *fileListInput) (*answer[api.Run], error) {
-	stored, err := s.storedRunFiles(ctx, in.ID, in.Body.Files)
+func (s *server) completeCase(ctx context.Context, in *fileListInput) (*answer[api.Case], error) {
+	stored, err := s.storedCaseFiles(ctx, in.ID, in.Body.Files)
 	if err != nil {
 		return nil, err
 	}
@@ -389,7 +389,7 @@ func (s *server) completeRun(ctx context.Context, in *fileListInput) (*answer[ap
 			return nil, huma.Error409Conflict(f.Path + " is not completely uploaded")
 		}
 	}
-	delete(stored, api.RunCopy)
+	delete(stored, api.CaseCopy)
 	bytes, storedBytes := int64(0), int64(0)
 	for path, objects := range stored { // also the files of the pushes before
 		f := storedFile(path, objects)
@@ -400,34 +400,34 @@ func (s *server) completeRun(ctx context.Context, in *fileListInput) (*answer[ap
 	}
 	r, err := s.db.setUploaded(ctx, in.ID, bytes, storedBytes)
 	if err != nil {
-		return nil, apiError(err, runName(in.ID))
+		return nil, apiError(err, caseName(in.ID))
 	}
-	return &answer[api.Run]{r}, s.writeRunCopy(ctx, r)
+	return &answer[api.Case]{r}, s.writeCaseCopy(ctx, r)
 }
 
-// writeRunCopy writes the row next to the files, so that the bucket can be understood without the database.
-func (s *server) writeRunCopy(ctx context.Context, r api.Run) error {
+// writeCaseCopy writes the row next to the files, so that the bucket can be understood without the database.
+func (s *server) writeCaseCopy(ctx context.Context, r api.Case) error {
 	text, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
 		return err
 	}
-	return s.s4.put(ctx, runDir(r.ID)+api.RunCopy, bytes.NewReader(text))
+	return s.s4.put(ctx, caseDir(r.ID)+api.CaseCopy, bytes.NewReader(text))
 }
 
-func (s *server) downloadRun(ctx context.Context, in *pathListInput) (*answer[[]api.Download], error) {
-	_, err := s.db.run(ctx, in.ID)
+func (s *server) downloadCase(ctx context.Context, in *pathListInput) (*answer[[]api.Download], error) {
+	_, err := s.db.caseByID(ctx, in.ID)
 	if err != nil {
-		return nil, apiError(err, runName(in.ID))
+		return nil, apiError(err, caseName(in.ID))
 	}
-	stored, err := s.s4.list(ctx, runDir(in.ID), "")
+	stored, err := s.s4.list(ctx, caseDir(in.ID), "")
 	if err != nil {
 		return nil, err
 	}
-	delete(stored, api.RunCopy)
+	delete(stored, api.CaseCopy)
 	downloads := make([]api.Download, len(in.Body.Paths))
 	for i, path := range in.Body.Paths {
 		if len(stored[path]) == 0 {
-			return nil, huma.Error404NotFound(fmt.Sprintf("%s has no file %s", runName(in.ID), path))
+			return nil, huma.Error404NotFound(fmt.Sprintf("%s has no file %s", caseName(in.ID), path))
 		}
 		f := storedFile(path, stored[path])
 		if !complete(stored[path], f.Bytes) {
@@ -442,32 +442,32 @@ func (s *server) downloadRun(ctx context.Context, in *pathListInput) (*answer[[]
 	return &answer[[]api.Download]{downloads}, nil
 }
 
-func (s *server) editRun(ctx context.Context, in *runEditInput) (*answer[api.Run], error) {
-	r, err := s.db.editRun(ctx, in.ID, in.Body)
+func (s *server) editCase(ctx context.Context, in *caseEditInput) (*answer[api.Case], error) {
+	r, err := s.db.editCase(ctx, in.ID, in.Body)
 	if err != nil {
-		return nil, apiError(err, runName(in.ID))
+		return nil, apiError(err, caseName(in.ID))
 	}
 	if r.Uploaded {
-		err = s.writeRunCopy(ctx, r)
+		err = s.writeCaseCopy(ctx, r)
 	}
-	return &answer[api.Run]{r}, err
+	return &answer[api.Case]{r}, err
 }
 
-// deleteRun also deletes the files of a run without a row, left by an interrupted deletion.
-func (s *server) deleteRun(ctx context.Context, in *RunPath) (*struct{}, error) {
-	found, err := s.db.deleteRun(ctx, in.ID)
+// deleteCase also deletes the files of a case without a row, left by an interrupted deletion.
+func (s *server) deleteCase(ctx context.Context, in *CasePath) (*struct{}, error) {
+	found, err := s.db.deleteCase(ctx, in.ID)
 	if foreignKey(err) {
-		return nil, huma.Error409Conflict(runName(in.ID) + " gave its flow file to another run")
+		return nil, huma.Error409Conflict(caseName(in.ID) + " gave its flow file to another case")
 	}
 	if err != nil {
 		return nil, err
 	}
-	stored, err := s.s4.list(ctx, runDir(in.ID), "")
+	stored, err := s.s4.list(ctx, caseDir(in.ID), "")
 	if err != nil {
 		return nil, err
 	}
 	if !found && len(stored) == 0 {
-		return nil, huma.Error404NotFound(runName(in.ID) + " is not in the catalog")
+		return nil, huma.Error404NotFound(caseName(in.ID) + " is not in the catalog")
 	}
 	var objects []object
 	for _, o := range stored {

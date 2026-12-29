@@ -1,4 +1,4 @@
-// kawalogd is the server of the catalog of grids and runs: rows in Postgres, files in S4.
+// kawalogd is the server of the catalog of grids and cases: rows in Postgres, files in S4.
 package main
 
 import (
@@ -17,7 +17,7 @@ import (
 	"github.com/alecthomas/kong"
 )
 
-const description = `Server of kawalog, the catalog of grids and runs.
+const description = `Server of kawalog, the catalog of grids and cases.
 
 These environment variables give the configuration:
 
@@ -94,7 +94,7 @@ func (*serveCommand) Run() error {
 		Handler:           newHandler(&server{db: db, s4: s4, tokens: tokens}),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      5 * time.Minute, // deleting a large run takes many requests to S4
+		WriteTimeout:      5 * time.Minute, // deleting a large case takes many requests to S4
 		IdleTimeout:       2 * time.Minute,
 	}
 	log.Printf("listening on %s", address)

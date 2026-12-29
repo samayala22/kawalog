@@ -15,10 +15,10 @@ import (
 // compressed on its own with zstd.
 const PieceSize = 64 << 20
 
-// RunCopy is the name of the copy of the row that the server keeps among the files of a run, not compressed.
-const RunCopy = "run.json"
+// CaseCopy is the name of the copy of the row that the server keeps among the files of a case, not compressed.
+const CaseCopy = "case.json"
 
-// Grid is a row of the table grid.
+// Grid is a row of the table grids.
 type Grid struct {
 	Name   string `json:"name" pattern:"^[A-Za-z0-9_-]+/[A-Za-z0-9_-]+(\\.(lb8|b8))?\\.ugrid$" doc:"<family>/<file>"`
 	BcFile string `json:"bc_file,omitempty" pattern:"^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$" doc:"optional companion BC file name in the same family folder"`
@@ -41,68 +41,69 @@ type GridUpload struct {
 	BcBytes int64  `json:"bc_bytes,omitempty" minimum:"1" maximum:"10485760" doc:"size of the optional companion BC file"`
 }
 
-// RunRow is the part of a run given by the client.
-type RunRow struct {
-	Campaign   string         `json:"campaign" minLength:"1" doc:"set of runs it belongs to"`
-	Label      string         `json:"label" minLength:"1" doc:"what makes this run different from the others"`
+// CaseRow is the part of a case given by the client.
+type CaseRow struct {
+	Campaign   string         `json:"campaign" minLength:"1" doc:"set of cases it belongs to"`
+	Label      string         `json:"label" minLength:"1" doc:"what makes this case different from the others"`
 	Grid       string         `json:"grid" doc:"name of its grid"`
-	FlowFrom   *int64         `json:"flow_from,omitempty" doc:"run whose flow file is the initial condition"`
+	FlowFrom   *int64         `json:"flow_from,omitempty" doc:"case whose flow file is the initial condition"`
 	Commit     string         `json:"commit" pattern:"^[0-9a-f]{40}$" doc:"commit of the solver"`
 	Patched    bool           `json:"patched" doc:"the source differed from the commit: build.patch is among the files"`
 	Input      map[string]any `json:"input,omitempty" required:"true" doc:"entire input.toml"`
 	Metrics    map[string]any `json:"metrics,omitempty" doc:"final scalar metrics of the solver"`
-	System     string         `json:"system" doc:"hardware that ran the solver"`
+	System     string         `json:"system" minLength:"1" doc:"hardware that ran the solver"`
 	Status     string         `json:"status" enum:"converged,max_iterations,stopped" doc:"how the run ended"`
 	StartedAt  time.Time      `json:"started_at" doc:"start of the run"`
 	FinishedAt time.Time      `json:"finished_at" doc:"end of the run"`
 }
 
-// Run is a row of the table run.
-type Run struct {
-	ID int64 `json:"id" doc:"number of the run"`
-	RunRow
+// Case is a row of the table cases.
+type Case struct {
+	ID int64 `json:"id" doc:"number of the case"`
+	CaseRow
+	WallSeconds int64 `json:"wall_seconds" doc:"wall time of the run, from started_at to finished_at"`
 	Uploaded    bool  `json:"uploaded" doc:"all files of the first push are in S4"`
 	Bytes       int64 `json:"bytes" doc:"size of its files after the last finished push"`
 	StoredBytes int64 `json:"stored_bytes" doc:"size of their compressed pieces in S4"`
 }
 
-// RunFiles is a run and its files.
-type RunFiles struct {
-	Run
+// CaseFiles is a case and its files.
+type CaseFiles struct {
+	Case
 	Files []StoredFile `json:"files" doc:"files in S4"`
 }
 
-// RunID is the answer to a new run.
-type RunID struct {
-	ID int64 `json:"id" doc:"number of the run"`
+// CaseID is the answer to a new case.
+type CaseID struct {
+	ID int64 `json:"id" doc:"number of the case"`
 }
 
-// RunEdit is a change of a run. Absent fields are kept.
-type RunEdit struct {
-	Campaign *string `json:"campaign,omitempty" minLength:"1" doc:"set of runs it belongs to"`
-	Label    *string `json:"label,omitempty" minLength:"1" doc:"what makes this run different from the others"`
+// CaseEdit is a change of a case. Absent fields are kept.
+type CaseEdit struct {
+	Campaign *string `json:"campaign,omitempty" minLength:"1" doc:"set of cases it belongs to"`
+	Label    *string `json:"label,omitempty" minLength:"1" doc:"what makes this case different from the others"`
 }
 
 // File is a file to upload.
 type File struct {
-	Path  string `json:"path" doc:"path in the run folder, with /"`
+	Path  string `json:"path" doc:"path in the case folder, with /"`
 	Bytes int64  `json:"bytes" minimum:"0" maximum:"1099511627776" doc:"size of the file"`
 }
 
 // StoredFile is a file in S4.
 type StoredFile struct {
-	Path        string `json:"path" doc:"path in the run folder, with /"`
+	Path        string `json:"path" doc:"path in the case folder, with /"`
 	Bytes       int64  `json:"bytes" doc:"size of the file"`
 	StoredBytes int64  `json:"stored_bytes" doc:"size of its compressed pieces in S4"`
 	Missing     int    `json:"missing,omitempty" doc:"number of pieces that were not uploaded"`
 }
 
-// FileList is the list of files to upload to a run.
+// FileList is the list of files to upload to a case.
 type FileList struct {
 	Files []File `json:"files" minItems:"1" nullable:"false" doc:"files to upload"`
 }
 
-// PathList is the list of files to download from a run.
+// PathList is the list of files to download from a case.
 type PathList struct {
 	Paths []string `json:"paths" minItems:"1" nullable:"false" doc:"paths of the files to download"`
 }
@@ -164,13 +165,13 @@ func ParsePieceName(name string) (path string, bytes int64, number int) {
 	return m[1], bytes, number
 }
 
-// CheckPath checks the path of a file of a run: relative, with /, and not to be confused with the names used in S4.
+// CheckPath checks the path of a file of a case: relative, with /, and not to be confused with the names used in S4.
 func CheckPath(path string) error {
 	if len(path) > 500 {
 		return fmt.Errorf("path longer than 500 bytes")
 	}
-	if path == RunCopy {
-		return fmt.Errorf("%s is written by the server", RunCopy)
+	if path == CaseCopy {
+		return fmt.Errorf("%s is written by the server", CaseCopy)
 	}
 	for _, c := range path {
 		if c < ' ' || c == 0x7f || c == '\\' || c == ':' || c == '\ufffd' {

@@ -1,6 +1,7 @@
 # kawalog
 
-Catalog of CFD grids and solver runs for `kawa`.
+Catalog of CFD grids and cases for `kawa`. A case is one input solved once by one build of `kawa`, with its solution.
+Solving the same input again makes a new case.
 
 - `kawalogd` (`server/`): HTTP API backed by PostgreSQL and MEGA S4.
 - `kawalog` (`client/`): CLI tool that transfers files to and from S4.
@@ -85,14 +86,14 @@ kawalog grid ls
 kawalog grid push grids/<family>/<file>.lb8.ugrid [--bc <file>]
 kawalog grid pull <family>/<file>.lb8.ugrid
 
-kawalog run push <folder> -c <campaign> -l "<label>" [--flow-from <id>] [--all]
-kawalog run ls [-c <campaign>] [--json]
-kawalog run show <id>
-kawalog run cat <id> <file>
-kawalog run pull <id> [--only history.csv,input.toml] [-o <folder>]
-kawalog run unpushed <folder>
-kawalog run edit <id> [-c <campaign>] [-l "<label>"]
-kawalog run rm <id> [--yes]
+kawalog case push <folder> -c <campaign> -l "<label>" [--flow-from <id>] [--all]
+kawalog case ls [-c <campaign>] [--json]
+kawalog case show <id>
+kawalog case cat <id> <file>
+kawalog case pull <id> [--only history.csv,input.toml] [-o <folder>]
+kawalog case unpushed <folder>
+kawalog case edit <id> [-c <campaign>] [-l "<label>"]
+kawalog case rm <id> [--yes]
 ```
 
 ## Tests

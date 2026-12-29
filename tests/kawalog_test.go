@@ -21,7 +21,7 @@ const metadata = `{"status": "converged", "started_at": "2026-12-27T14:02:11Z", 
 "commit": "b83aea9736797233e59556f5396d750db95a6c95", "patched": false, "system": "RTX 4090",
 "metrics": {"iterations": 120, "cx": 0.015}}`
 
-const flowFile = "[code_run_control]\nflow_file = \"../case/a_000100.flow\"\n"
+const flowFile = "[code_run_control]\nflow_file = \"../first/a_000100.flow\"\n"
 
 func input(grid string) string {
 	return "[project]\nrootname = \"a\"\ngrid_file = \"../grids/" + grid + "\"\n"
@@ -130,52 +130,53 @@ func TestGrid(t *testing.T) {
 	c.fail("not in the catalog", "grid", "pull", name, "-o", "copy")
 }
 
-// The life of a run whose push and pull are killed on the way.
-func TestRun(t *testing.T) {
+// The life of a case whose push and pull are killed on the way.
+func TestCase(t *testing.T) {
 	t.Parallel()
 	c := newClient(t)
 	c.useToken("rw") // enough for all but the deletions
-	grid := "run/x.lb8.ugrid"
+	grid := "case/x.lb8.ugrid"
 	random := make([]byte, 2*api.PieceSize)
 	rand.Read(random)
-	c.write("case/a_volume.szplt", string(random)+strings.Repeat("kawa", api.PieceSize/4+1000)) // the end can be compressed
-	c.write("case/history.csv", "")
-	c.write("case/input.toml", input(grid))
-	c.write("case/notes/drag + lift é.md", "not from kawa")
+	c.write("first/a_volume.szplt", string(random)+strings.Repeat("kawa", api.PieceSize/4+1000)) // the end can be compressed
+	c.write("first/history.csv", "")
+	c.write("first/input.toml", input(grid))
+	c.write("first/notes/drag + lift é.md", "not from kawa")
 	names := []string{"a_volume.szplt", "history.csv", "input.toml", "metadata.json"}
 	const pieces = 7 // of these files
 
-	c.fail("has failed or has not ended", "run", "push", "case", "-c", "run", "-l", "first")
-	c.write("case/metadata.json", metadata)
-	c.fail("push it first", "run", "push", "case", "-c", "run", "-l", "first")
+	c.fail("has failed or has not ended", "case", "push", "first", "-c", "case", "-l", "first")
+	c.write("first/metadata.json", metadata)
+	c.fail("push it first", "case", "push", "first", "-c", "case", "-l", "first")
 	c.pushGrid(grid)
 
 	// Push
 	c.proxy.expect(nil)
-	push := c.command("run", "push", "case", "-c", "run", "-l", "first", "-j", "1")
+	push := c.command("case", "push", "first", "-c", "case", "-l", "first", "-j", "1")
 	check(t, push.Start())
 	c.waitForTransfers("PUT", 2)
 	kill(t, push)
-	if s := c.run("run", "unpushed", "."); !strings.Contains(s, "not finished") {
+	if s := c.run("case", "unpushed", "."); !strings.Contains(s, "not finished") {
 		t.Fatal(s)
 	}
 	c.proxy.expect(nil)
-	r := output[api.Run](c, "run", "push", "--json", "case")
+	r := output[api.Case](c, "case", "push", "--json", "first")
 	if c.proxy.transfers("PUT") != pieces-1 {
 		t.Fatal(c.proxy.transfers("PUT"), "pieces sent again")
 	}
-	if !r.Uploaded || r.Grid != grid || r.Status != "converged" || r.System != "RTX 4090" || r.Metrics["iterations"] != float64(120) ||
+	if !r.Uploaded || r.Grid != grid || r.Status != "converged" || r.System != "RTX 4090" || r.WallSeconds != 3600 ||
+		r.Metrics["iterations"] != float64(120) ||
 		r.Bytes < 3*api.PieceSize || r.StoredBytes > 2*api.PieceSize+100000 {
 		t.Fatalf("%+v", r)
 	}
-	if s := c.run("run", "unpushed", "."); s != "" {
+	if s := c.run("case", "unpushed", "."); s != "" {
 		t.Fatal(s)
 	}
 	id := fmt.Sprint(r.ID)
 
 	// Pull
 	c.proxy.expect(nil)
-	pull := c.command("run", "pull", id, "-o", "copy", "-j", "1")
+	pull := c.command("case", "pull", id, "-o", "copy", "-j", "1")
 	check(t, pull.Start())
 	c.waitForTransfers("GET", 2)
 	kill(t, pull)
@@ -183,46 +184,46 @@ func TestRun(t *testing.T) {
 		t.Fatal("an incomplete file has its final name")
 	}
 	c.proxy.expect(nil)
-	c.run("run", "pull", id, "-o", "copy")
+	c.run("case", "pull", id, "-o", "copy")
 	if c.proxy.transfers("GET") != pieces-2 { // without the empty file either: nothing to fetch
 		t.Fatal(c.proxy.transfers("GET"), "pieces fetched again")
 	}
-	c.same("case", "copy", names...)
+	c.same("first", "copy", names...)
 
 	// More files, cat (text vs binary/oversized), and a changed one
-	c.write("case/small.bin", "header\x00\x01\x02")
-	c.run("run", "push", "case", "--all")
-	c.run("run", "pull", id, "--only", "notes/drag + lift é.md")
-	c.same("case", "run_"+id, "notes/drag + lift é.md")
-	if got := c.run("run", "cat", id, "notes/drag + lift é.md"); got != "not from kawa" {
+	c.write("first/small.bin", "header\x00\x01\x02")
+	c.run("case", "push", "first", "--all")
+	c.run("case", "pull", id, "--only", "notes/drag + lift é.md")
+	c.same("first", "case_"+id, "notes/drag + lift é.md")
+	if got := c.run("case", "cat", id, "notes/drag + lift é.md"); got != "not from kawa" {
 		t.Fatalf("cat: %q", got)
 	}
-	c.fail("not a text file", "run", "cat", id, "small.bin")
-	c.fail("above --max-size", "run", "cat", id, "a_volume.szplt")
-	c.write("case/metadata.json", strings.Replace(metadata, "4090", "5090", 1))
-	c.fail("the local file differs", "run", "push", "case")
+	c.fail("not a text file", "case", "cat", id, "small.bin")
+	c.fail("above --max-size", "case", "cat", id, "a_volume.szplt")
+	c.write("first/metadata.json", strings.Replace(metadata, "4090", "5090", 1))
+	c.fail("the local file differs", "case", "push", "first")
 
-	// A run that starts from its flow file (without optional metrics)
+	// A case that starts from its flow file (without optional metrics)
 	c.write("second/metadata.json", `{"status": "converged", "started_at": "2026-12-27T14:02:11Z", "finished_at": "2026-12-27T15:02:11Z", "commit": "b83aea9736797233e59556f5396d750db95a6c95", "patched": false, "system": "RTX 4090"}`)
 	c.write("second/input.toml", input(grid)+flowFile)
-	c.fail("give its run with --flow-from", "run", "push", "second", "-c", "run", "-l", "second")
-	second := fmt.Sprint(output[api.Run](c, "run", "push", "second", "-c", "run", "-l", "second", "--flow-from", id, "--json").ID)
-	c.run("run", "edit", second, "-l", "edited")
-	runs := output[[]api.Run](c, "run", "ls", "-c", "run", "--input", `{"code_run_control": {}}`, "--json")
-	if len(runs) != 1 || runs[0].Label != "edited" || runs[0].System != "RTX 4090" || fmt.Sprint(*runs[0].FlowFrom) != id {
-		t.Fatalf("%+v", runs)
+	c.fail("give its case with --flow-from", "case", "push", "second", "-c", "case", "-l", "second")
+	second := fmt.Sprint(output[api.Case](c, "case", "push", "second", "-c", "case", "-l", "second", "--flow-from", id, "--json").ID)
+	c.run("case", "edit", second, "-l", "edited")
+	cases := output[[]api.Case](c, "case", "ls", "-c", "case", "--input", `{"code_run_control": {}}`, "--json")
+	if len(cases) != 1 || cases[0].Label != "edited" || cases[0].System != "RTX 4090" || fmt.Sprint(*cases[0].FlowFrom) != id {
+		t.Fatalf("%+v", cases)
 	}
 
 	// Deletion
-	c.fail("has the rights rw, and this needs d", "run", "rm", second, "--yes")
+	c.fail("has the rights rw, and this needs d", "case", "rm", second, "--yes")
 	c.useToken("rwd")
-	c.fail("gave its flow file to another run", "run", "rm", id, "--yes")
-	c.fail("is used by a run", "grid", "rm", grid, "--yes")
-	c.run("run", "rm", second, "--yes")
-	if n := len(output[api.RunFiles](c, "run", "show", id).Files); n != len(names)+2 {
-		t.Fatal(n, "files left in the other run")
+	c.fail("gave its flow file to another case", "case", "rm", id, "--yes")
+	c.fail("is used by a case", "grid", "rm", grid, "--yes")
+	c.run("case", "rm", second, "--yes")
+	if n := len(output[api.CaseFiles](c, "case", "show", id).Files); n != len(names)+2 {
+		t.Fatal(n, "files left in the other case")
 	}
-	c.run("run", "rm", id, "--yes")
+	c.run("case", "rm", id, "--yes")
 	c.run("grid", "rm", grid, "--yes")
 }
 
@@ -231,17 +232,17 @@ func TestFaults(t *testing.T) {
 	t.Parallel()
 	c := newClient(t)
 	c.pushGrid("faults/x.lb8.ugrid")
-	c.write("case/metadata.json", metadata)
-	c.write("case/input.toml", input("faults/x.lb8.ugrid"))
-	c.write("case/history.csv", strings.Repeat("1.0,2.0\n", 1000))
+	c.write("first/metadata.json", metadata)
+	c.write("first/input.toml", input("faults/x.lb8.ugrid"))
+	c.write("first/history.csv", strings.Repeat("1.0,2.0\n", 1000))
 	c.proxy.expect(map[string][]string{"PUT": {"cut", "503", "lost", "cut", "lost"}, "GET": {"lost", "503", "corrupt", "lost", "corrupt"}})
-	id := fmt.Sprint(output[api.Run](c, "run", "push", "case", "-c", "faults", "-l", "x", "--json").ID)
-	c.run("run", "pull", id, "-o", "copy")
-	c.same("case", "copy", "metadata.json", "input.toml", "history.csv")
+	id := fmt.Sprint(output[api.Case](c, "case", "push", "first", "-c", "faults", "-l", "x", "--json").ID)
+	c.run("case", "pull", id, "-o", "copy")
+	c.same("first", "copy", "metadata.json", "input.toml", "history.csv")
 	if c.proxy.transfers("PUT") < 6 || c.proxy.transfers("GET") != 3+5 {
 		t.Fatal("not all faults happened")
 	}
-	c.run("run", "rm", id, "--yes")
+	c.run("case", "rm", id, "--yes")
 	c.run("grid", "rm", "faults/x.lb8.ugrid", "--yes")
 }
 
@@ -250,9 +251,9 @@ func TestTokens(t *testing.T) {
 	t.Parallel()
 	requests := [][3]string{ // method, path, right that it needs
 		{"GET", "/grids", "r"}, {"GET", "/grids/a/b.ugrid", "r"}, {"POST", "/grid-uploads", "w"}, {"POST", "/grids", "w"},
-		{"DELETE", "/grids/a/b.ugrid", "d"}, {"GET", "/runs", "r"}, {"GET", "/runs/999999", "r"},
-		{"POST", "/runs", "w"}, {"POST", "/runs/999999/uploads", "w"}, {"POST", "/runs/999999/complete", "w"},
-		{"POST", "/runs/999999/downloads", "r"}, {"PATCH", "/runs/999999", "w"}, {"DELETE", "/runs/999999", "d"},
+		{"DELETE", "/grids/a/b.ugrid", "d"}, {"GET", "/cases", "r"}, {"GET", "/cases/999999", "r"},
+		{"POST", "/cases", "w"}, {"POST", "/cases/999999/uploads", "w"}, {"POST", "/cases/999999/complete", "w"},
+		{"POST", "/cases/999999/downloads", "r"}, {"PATCH", "/cases/999999", "w"}, {"DELETE", "/cases/999999", "d"},
 	}
 	for _, r := range requests {
 		if status, _ := request(t, "wrong", r[0], r[1], nil); status != 401 {
@@ -292,9 +293,9 @@ func TestRefusedPaths(t *testing.T) {
 			t.Fatalf("bc_file %q: status %d", bc, status)
 		}
 	}
-	for _, path := range []string{"", "../x", "/x", "a/../x", "a//b", "a\\b", "C:/x", "a\x00b", "run.json", "x.parts/5/00001.zst"} {
+	for _, path := range []string{"", "../x", "/x", "a/../x", "a//b", "a\\b", "C:/x", "a\x00b", "case.json", "x.parts/5/00001.zst"} {
 		files := api.FileList{Files: []api.File{{Path: path, Bytes: 1}}}
-		if status, _ := request(t, tokens["rwd"], "POST", "/runs/999999/uploads", files); status != 422 {
+		if status, _ := request(t, tokens["rwd"], "POST", "/cases/999999/uploads", files); status != 422 {
 			t.Fatalf("%q: status %d", path, status)
 		}
 	}
@@ -333,9 +334,9 @@ func TestBackup(t *testing.T) { // not parallel: the rows must not change
 	}
 	c := newClient(t)
 	c.pushGrid("backup/x.lb8.ugrid")
-	c.write("case/metadata.json", metadata)
-	c.write("case/input.toml", input("backup/x.lb8.ugrid"))
-	id := fmt.Sprint(output[api.Run](c, "run", "push", "case", "-c", "backup", "-l", "saved", "--json").ID)
+	c.write("first/metadata.json", metadata)
+	c.write("first/input.toml", input("backup/x.lb8.ugrid"))
+	id := fmt.Sprint(output[api.Case](c, "case", "push", "first", "-c", "backup", "-l", "saved", "--json").ID)
 
 	inContainer(t, nil, "/tmp/kawalogd", "backup")
 	keys, err := objects("backups/")
@@ -344,12 +345,12 @@ func TestBackup(t *testing.T) { // not parallel: the rows must not change
 	}
 	inContainer(t, nil, "psql", "-c", "drop database if exists kawalog_restored", "-c", "create database kawalog_restored")
 	inContainer(t, object(t, keys[0]), "pg_restore", "--exit-on-error", "--dbname=kawalog_restored")
-	rows := "select json_agg(grid order by name)::text || (select json_agg(run order by id)::text from run) from grid"
+	rows := "select json_agg(grids order by name)::text || (select json_agg(cases order by id)::text from cases) from grids"
 	before := inContainer(t, nil, "psql", "-Atc", rows)
 	after := inContainer(t, nil, "psql", "-Atd", "kawalog_restored", "-c", rows)
 	if !bytes.Contains(before, []byte("saved")) || !bytes.Equal(before, after) {
 		t.Fatalf("%s\n%s", before, after)
 	}
-	c.run("run", "rm", id, "--yes")
+	c.run("case", "rm", id, "--yes")
 	c.run("grid", "rm", "backup/x.lb8.ugrid", "--yes")
 }
