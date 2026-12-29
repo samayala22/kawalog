@@ -245,12 +245,13 @@ func gridName(path string) (string, error) {
 
 type gridPush struct {
 	File string `arg:"" help:"Grid file."`
+	BC   string `placeholder:"FILE" help:"Companion boundary-condition file (for .ugrid, defaults to <stem>.mapbc next to the grid)."`
 	JSON bool   `help:"Show the result in JSON."`
 	Transfer
 }
 
 func (*gridPush) Help() string {
-	return `The name of the grid in the catalog is <family>/<file>: the last folder and the file name of its path. The file name must end in .lb8.ugrid, .b8.ugrid or .ugrid.
+	return `The name of the grid in the catalog is <family>/<file>: the last folder and the file name of its path. For .ugrid files, a companion BC file is required (defaults to <stem>.mapbc next to the grid; use --bc for another file or format such as .bmap).
 
 You cannot replace a grid that is in the catalog.
 
@@ -266,20 +267,37 @@ func (c *gridPush) Run() error {
 	if err != nil {
 		return err
 	}
+	bcPath := c.BC
+	if bcPath == "" {
+		bcPath = defaultBCFile(c.File)
+	}
+	req := api.GridUpload{Name: name}
+	paths := []string{c.File}
+	bcFile := ""
+	if bcPath != "" {
+		info, err := os.Stat(bcPath)
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			return fmt.Errorf("%s: companion BC file %s is missing or empty (use --bc to specify another file)", c.File, bcPath)
+		}
+		req.BcBytes = info.Size()
+		bcFile = filepath.Base(bcPath)
+		paths = append(paths, bcPath)
+	}
 	hash, bytes, err := sha256File(c.File)
 	if err != nil {
 		return err
 	}
-	var plan api.UploadPlan
-	err = callAgain("POST", "/grid-uploads", api.GridUpload{Name: name, Bytes: bytes}, &plan)
+	req.Bytes = bytes
+	var plans []api.UploadPlan
+	err = callAgain("POST", "/grid-uploads", req, &plans)
 	if err != nil {
 		return err
 	}
-	err = upload([]string{c.File}, []api.UploadPlan{plan}, c.Transfer)
+	err = upload(paths, plans, c.Transfer)
 	if err != nil {
 		return err
 	}
-	row := api.Grid{Name: name, Sha256: hash, Bytes: bytes, Nnodes: nnodes, Ncells: ncells}
+	row := api.Grid{Name: name, BcFile: bcFile, Sha256: hash, Bytes: bytes, Nnodes: nnodes, Ncells: ncells}
 	err = callAgain("POST", "/grids", row, nil)
 	if err != nil {
 		return err
@@ -317,19 +335,25 @@ func (c *gridPull) Run() error {
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(folder, filepath.FromSlash(g.Name))
-	err = os.MkdirAll(filepath.Dir(path), 0o755)
+	paths := make([]string, len(g.Files))
+	for i, f := range g.Files {
+		if !filepath.IsLocal(filepath.FromSlash(f.Path)) {
+			return fmt.Errorf("the server gave a path outside of the folder: %q", f.Path)
+		}
+		paths[i] = filepath.Join(folder, filepath.FromSlash(f.Path))
+		err = os.MkdirAll(filepath.Dir(paths[i]), 0o755)
+		if err != nil {
+			return err
+		}
+	}
+	err = download(paths, g.Files, c.Transfer)
 	if err != nil {
 		return err
 	}
-	err = download([]string{path}, []api.Download{{Path: g.Name, Bytes: g.Bytes, Pieces: g.Pieces}}, c.Transfer)
-	if err != nil {
-		return err
-	}
-	written := path + ".part"
+	written := paths[0] + ".part"
 	_, err = os.Stat(written)
 	if err != nil { // the grid was there already
-		written = path
+		written = paths[0]
 	}
 	hash, _, err := sha256File(written)
 	if err != nil {
@@ -338,8 +362,10 @@ func (c *gridPull) Run() error {
 	if hash != g.Sha256 {
 		return fmt.Errorf("%s does not have the SHA-256 of the catalog", written)
 	}
-	fmt.Println(path)
-	return finish([]string{path})
+	for _, path := range paths {
+		fmt.Println(path)
+	}
+	return finish(paths)
 }
 
 // gridsFolder finds grids/ of the git repository of the current folder.

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -47,4 +48,13 @@ func gridCounts(path string) (nnodes, ncells int64, err error) {
 	}
 	ncells = int64(n[3]) + int64(n[4]) + int64(n[5]) + int64(n[6])
 	return int64(n[0]), ncells, nil
+}
+
+// defaultBCFile returns <stem>.mapbc next to a .ugrid file, or "" for other formats.
+func defaultBCFile(path string) string {
+	if !strings.HasSuffix(path, ".ugrid") {
+		return ""
+	}
+	stem, _, _ := strings.Cut(filepath.Base(path), ".")
+	return filepath.Join(filepath.Dir(path), stem+".mapbc")
 }

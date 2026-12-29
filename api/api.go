@@ -20,23 +20,25 @@ const RunCopy = "run.json"
 
 // Grid is a row of the table grid.
 type Grid struct {
-	Name   string `json:"name" pattern:"^[A-Za-z0-9_-]+/[A-Za-z0-9_-][A-Za-z0-9._-]*\\.ugrid$" doc:"<family>/<file>"`
-	Sha256 string `json:"sha256" pattern:"^[0-9a-f]{64}$" doc:"SHA-256 of the file"`
-	Bytes  int64  `json:"bytes" minimum:"1" maximum:"1099511627776" doc:"size of the file"`
+	Name   string `json:"name" pattern:"^[A-Za-z0-9_-]+/[A-Za-z0-9_-]+(\\.(lb8|b8))?\\.ugrid$" doc:"<family>/<file>"`
+	BcFile string `json:"bc_file,omitempty" pattern:"^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$" doc:"optional companion BC file name in the same family folder"`
+	Sha256 string `json:"sha256" pattern:"^[0-9a-f]{64}$" doc:"SHA-256 of the grid file"`
+	Bytes  int64  `json:"bytes" minimum:"1" maximum:"1099511627776" doc:"size of the grid file"`
 	Nnodes int64  `json:"nnodes" minimum:"0" doc:"number of nodes"`
 	Ncells int64  `json:"ncells" minimum:"0" doc:"number of volume cells"`
 }
 
-// GridDownload is a grid and the pieces of its file.
+// GridDownload is a grid and its files (the mesh and optional companion BC file).
 type GridDownload struct {
 	Grid
-	Pieces []PieceDownload `json:"pieces" doc:"all pieces, in order"`
+	Files []Download `json:"files" doc:"grid file and optional companion BC file, each with its pieces in order"`
 }
 
 // GridUpload is the request to upload a grid.
 type GridUpload struct {
-	Name  string `json:"name" pattern:"^[A-Za-z0-9_-]+/[A-Za-z0-9_-][A-Za-z0-9._-]*\\.ugrid$" doc:"<family>/<file>"`
-	Bytes int64  `json:"bytes" minimum:"1" maximum:"1099511627776" doc:"size of the file"`
+	Name    string `json:"name" pattern:"^[A-Za-z0-9_-]+/[A-Za-z0-9_-]+(\\.(lb8|b8))?\\.ugrid$" doc:"<family>/<file>"`
+	Bytes   int64  `json:"bytes" minimum:"1" maximum:"1099511627776" doc:"size of the grid file"`
+	BcBytes int64  `json:"bc_bytes,omitempty" minimum:"1" maximum:"10485760" doc:"size of the optional companion BC file"`
 }
 
 // RunRow is the part of a run given by the client.

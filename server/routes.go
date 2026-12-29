@@ -12,6 +12,7 @@ import (
 	"log"
 	"maps"
 	"net/http"
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -50,7 +51,7 @@ type answer[T any] struct {
 // GridPath is the name of a grid in a URL. Huma ignores the parameters of an embedded type that is not exported.
 type GridPath struct {
 	Family string `path:"family" pattern:"^[A-Za-z0-9_-]+$" doc:"directory under grids/"`
-	File   string `path:"file" pattern:"^[A-Za-z0-9_-][A-Za-z0-9._-]*\\.ugrid$" doc:"file name"`
+	File   string `path:"file" pattern:"^[A-Za-z0-9_-]+(\\.(lb8|b8))?\\.ugrid$" doc:"file name"`
 }
 
 func (p *GridPath) name() string {
@@ -189,10 +190,25 @@ func (s *server) getGrid(ctx context.Context, in *GridPath) (*answer[api.GridDow
 		return nil, huma.Error409Conflict("the file of grid " + g.Name + " is not complete in S4")
 	}
 	pieces, err := s.s4.downloads(ctx, stored[g.Name])
-	return &answer[api.GridDownload]{api.GridDownload{Grid: g, Pieces: pieces}}, err
+	if err != nil {
+		return nil, err
+	}
+	files := []api.Download{{Path: g.Name, Bytes: g.Bytes, Pieces: pieces}}
+	if g.BcFile != "" {
+		objects := stored[g.Name+".bc"]
+		if len(objects) == 0 || objects[0].bytes <= 0 || !complete(objects, objects[0].bytes) {
+			return nil, huma.Error409Conflict("the BC file of grid " + g.Name + " is not complete in S4")
+		}
+		bcPieces, err := s.s4.downloads(ctx, objects)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, api.Download{Path: in.Family + "/" + g.BcFile, Bytes: objects[0].bytes, Pieces: bcPieces})
+	}
+	return &answer[api.GridDownload]{api.GridDownload{Grid: g, Files: files}}, nil
 }
 
-func (s *server) uploadGrid(ctx context.Context, in *gridUploadInput) (*answer[api.UploadPlan], error) {
+func (s *server) uploadGrid(ctx context.Context, in *gridUploadInput) (*answer[[]api.UploadPlan], error) {
 	name := in.Body.Name
 	_, err := s.db.grid(ctx, name)
 	if err == nil {
@@ -209,17 +225,43 @@ func (s *server) uploadGrid(ctx context.Context, in *gridUploadInput) (*answer[a
 		return nil, huma.Error409Conflict("S4 has pieces of another grid " + name + "; delete it first")
 	}
 	plan, err := s.s4.uploadPlan(ctx, gridDir, api.File{Path: name, Bytes: in.Body.Bytes}, stored[name])
-	return &answer[api.UploadPlan]{plan}, err
+	if err != nil {
+		return nil, err
+	}
+	plans := []api.UploadPlan{plan}
+	if in.Body.BcBytes > 0 {
+		bcKey := name + ".bc"
+		if !sameFile(stored[bcKey], in.Body.BcBytes) {
+			return nil, huma.Error409Conflict("S4 has pieces of another BC file for grid " + name + "; delete it first")
+		}
+		bcPlan, err := s.s4.uploadPlan(ctx, gridDir, api.File{Path: bcKey, Bytes: in.Body.BcBytes}, stored[bcKey])
+		if err != nil {
+			return nil, err
+		}
+		plans = append(plans, bcPlan)
+	}
+	return &answer[[]api.UploadPlan]{plans}, nil
 }
 
 func (s *server) addGrid(ctx context.Context, in *gridInput) (*answer[api.Grid], error) {
 	name := in.Body.Name
+	if in.Body.BcFile != "" && in.Body.BcFile == path.Base(name) {
+		return nil, huma.Error422UnprocessableEntity("validation failed",
+			&huma.ErrorDetail{Location: "body.bc_file", Message: "must differ from the grid file name"})
+	}
 	stored, err := s.s4.list(ctx, gridDir, name)
 	if err != nil {
 		return nil, err
 	}
 	if !complete(stored[name], in.Body.Bytes) {
 		return nil, huma.Error409Conflict("the file of grid " + name + " is not completely uploaded")
+	}
+	bcObjects := stored[name+".bc"]
+	if in.Body.BcFile != "" && (len(bcObjects) == 0 || bcObjects[0].bytes <= 0 || !complete(bcObjects, bcObjects[0].bytes)) {
+		return nil, huma.Error409Conflict("the BC file of grid " + name + " is not completely uploaded")
+	}
+	if in.Body.BcFile == "" && len(bcObjects) > 0 {
+		return nil, huma.Error409Conflict("a BC file was uploaded for grid " + name + "; set bc_file or delete it first")
 	}
 	g, err := s.db.insertGrid(ctx, in.Body)
 	if errors.Is(err, pgx.ErrNoRows) { // it exists: accept a repeated request
@@ -248,10 +290,11 @@ func (s *server) deleteGrid(ctx context.Context, in *GridPath) (*struct{}, error
 	if err != nil {
 		return nil, err
 	}
-	if !found && len(stored[name]) == 0 {
+	objects := append(slices.Clone(stored[name]), stored[name+".bc"]...)
+	if !found && len(objects) == 0 {
 		return nil, huma.Error404NotFound("grid " + name + " is not in the catalog")
 	}
-	return nil, s.s4.remove(ctx, stored[name])
+	return nil, s.s4.remove(ctx, objects)
 }
 
 // Runs

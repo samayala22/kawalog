@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -26,15 +27,23 @@ func input(grid string) string {
 	return "[project]\nrootname = \"a\"\ngrid_file = \"../grids/" + grid + "\"\n"
 }
 
-// pushGrid pushes a grid of one tetrahedron: 4 nodes, 4 triangles with a tag.
+const mapbcContent = "3\n1 4000 wing\n2 6662 symmetry\n3 5050 farfield\n"
+
+func mapbcOf(name string) string {
+	stem, _, _ := strings.Cut(path.Base(name), ".")
+	return path.Join(path.Dir(name), stem+".mapbc")
+}
+
+// pushGrid pushes a grid of one tetrahedron: 4 nodes, 4 triangles with a tag, paired with its .mapbc.
 func (c *client) pushGrid(name string) string {
 	c.t.Helper()
 	var b bytes.Buffer
 	binary.Write(&b, binary.LittleEndian, []int32{4, 4, 0, 1, 0, 0, 0})
 	b.Write(make([]byte, 4*24+4*16+16))
 	c.write("grids/"+name, b.String())
+	c.write("grids/"+mapbcOf(name), mapbcContent)
 	g := output[api.Grid](c, "grid", "push", "grids/"+name, "--json")
-	if g.Name != name || g.Nnodes != 4 || g.Ncells != 1 {
+	if g.Name != name || g.BcFile != filepath.Base(mapbcOf(name)) || g.Nnodes != 4 || g.Ncells != 1 {
 		c.t.Fatalf("%+v", g)
 	}
 	return b.String()
@@ -75,17 +84,44 @@ func TestGrid(t *testing.T) {
 	t.Parallel()
 	c := newClient(t)
 	name := "grid/x.lb8.ugrid"
+	mapbc := "grid/x.mapbc"
+
+	// Missing BC file is refused for .ugrid
+	var b bytes.Buffer
+	binary.Write(&b, binary.LittleEndian, []int32{4, 4, 0, 1, 0, 0, 0})
+	b.Write(make([]byte, 4*24+4*16+16))
+	c.write("grids/grid/no_bc.lb8.ugrid", b.String())
+	c.fail("companion BC file", "grid", "push", "grids/grid/no_bc.lb8.ugrid")
+
 	content := c.pushGrid(name)
 	c.fail("already in the catalog", "grid", "push", "grids/"+name)
 	c.write("grids/grid/x.b8.ugrid", content)
 	c.fail("UGRID header", "grid", "push", "grids/grid/x.b8.ugrid") // the other byte order
 
+	// Second grid sharing the same stem (.ugrid with custom .bmap) keeps its own .bc in S4
+	textGrid := "4 4 0 1 0 0 0\n0 0 0\n1 0 0\n0 1 0\n0 0 1\n1 2 3\n1 2 4\n2 3 4\n1 3 4\n1\n1\n1\n1\n1 2 3 4\n"
+	c.write("grids/grid/x.ugrid", textGrid)
+	c.write("grids/grid/x.bmap", "type: viscous_wall\n")
+	g2 := output[api.Grid](c, "grid", "push", "grids/grid/x.ugrid", "--bc", "grids/grid/x.bmap", "--json")
+	if g2.BcFile != "x.bmap" {
+		t.Fatalf("%+v", g2)
+	}
+	c.run("grid", "pull", "grid/x.ugrid", "-o", "bmap_copy")
+	if c.read("bmap_copy/grid/x.bmap") != "type: viscous_wall\n" {
+		t.Fatal("the pulled .bmap differs")
+	}
+	c.run("grid", "rm", "grid/x.ugrid", "--yes")
+
 	check(t, os.MkdirAll(filepath.Join(c.folder, ".git"), 0o755)) // pull goes to grids/ of the repository
 	c.write("grids/"+name, "version https://git-lfs.github.com/spec/v1\n")
+	check(t, os.Remove(filepath.Join(c.folder, "grids", mapbc)))
 	c.run("grid", "pull", name)
-	if c.read("grids/"+name) != content {
-		t.Fatal("the pulled grid differs")
+	if c.read("grids/"+name) != content || c.read("grids/"+mapbc) != mapbcContent {
+		t.Fatal("the pulled grid or .mapbc differs")
 	}
+	c.write("grids/"+mapbc, "changed")
+	c.fail("never replaced", "grid", "pull", name)
+	c.write("grids/"+mapbc, mapbcContent)
 	c.write("grids/"+name, "mine")
 	c.fail("never replaced", "grid", "pull", name)
 
@@ -244,9 +280,16 @@ func TestTokens(t *testing.T) {
 // Names and paths that would leave their place in S4. The client never sends them.
 func TestRefusedPaths(t *testing.T) {
 	t.Parallel()
-	for _, name := range []string{"x.ugrid", "../x.ugrid", "a/../x.ugrid", "a/..", "/a/x.ugrid", "a\\x.ugrid", "a/x.su2"} {
-		if status, _ := request(t, tokens["rwd"], "POST", "/grid-uploads", api.GridUpload{Name: name, Bytes: 5}); status != 422 {
+	for _, name := range []string{"x.ugrid", "../x.ugrid", "a/../x.ugrid", "a/..", "/a/x.ugrid", "a\\x.ugrid", "a/x.su2",
+		"a/x.y.lb8.ugrid", "a/x.ugrid.ugrid"} {
+		if status, _ := request(t, tokens["rwd"], "POST", "/grid-uploads", api.GridUpload{Name: name, Bytes: 5, BcBytes: 5}); status != 422 {
 			t.Fatalf("%q: status %d", name, status)
+		}
+	}
+	for _, bc := range []string{"../x.mapbc", "a/x.mapbc", ".hidden", "noext", "x.y.mapbc", "x.lb8.ugrid"} {
+		g := api.Grid{Name: "a/x.lb8.ugrid", BcFile: bc, Sha256: strings.Repeat("0", 64), Bytes: 5, Nnodes: 1, Ncells: 1}
+		if status, _ := request(t, tokens["rwd"], "POST", "/grids", g); status != 422 {
+			t.Fatalf("bc_file %q: status %d", bc, status)
 		}
 	}
 	for _, path := range []string{"", "../x", "/x", "a/../x", "a//b", "a\\b", "C:/x", "a\x00b", "run.json", "x.parts/5/00001.zst"} {

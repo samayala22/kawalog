@@ -82,7 +82,7 @@ Run `kawalog --help` or `kawalog <group> <command> --help` for full command usag
 
 ```bash
 kawalog grid ls
-kawalog grid push grids/<family>/<file>.lb8.ugrid
+kawalog grid push grids/<family>/<file>.lb8.ugrid [--bc <file>]
 kawalog grid pull <family>/<file>.lb8.ugrid
 
 kawalog run push <folder> -c <campaign> -l "<label>" [--flow-from <id>] [--all]

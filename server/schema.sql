@@ -1,9 +1,10 @@
 create table grid (
-    name   text primary key check (name ~ '^[A-Za-z0-9_-]+/[A-Za-z0-9_-][A-Za-z0-9._-]*\.ugrid$'), -- <family>/<file>
-    sha256 text not null check (sha256 ~ '^[0-9a-f]{64}$'),
-    bytes  bigint not null check (bytes > 0),
-    nnodes bigint not null,
-    ncells bigint not null
+    name    text primary key check (name ~ '^[A-Za-z0-9_-]+/[A-Za-z0-9_-]+(\.(lb8|b8))?\.ugrid$'), -- <family>/<file>
+    bc_file text not null default '' check (bc_file = '' or bc_file ~ '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$'),
+    sha256  text not null check (sha256 ~ '^[0-9a-f]{64}$'),
+    bytes   bigint not null check (bytes > 0),
+    nnodes  bigint not null,
+    ncells  bigint not null
 );
 
 create table run (

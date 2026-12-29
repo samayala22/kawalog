@@ -20,7 +20,7 @@ import (
 //go:embed schema.sql
 var schema string
 
-const gridColumns = "name, sha256, bytes, nnodes, ncells"
+const gridColumns = "name, bc_file, sha256, bytes, nnodes, ncells"
 const runColumns = "id, campaign, label, grid, flow_from, commit, patched, input, metrics, system, status, " +
 	"started_at, finished_at, uploaded, bytes, stored_bytes"
 
@@ -78,9 +78,9 @@ func (d *database) grid(ctx context.Context, name string) (api.Grid, error) {
 
 // insertGrid returns pgx.ErrNoRows if the grid exists.
 func (d *database) insertGrid(ctx context.Context, g api.Grid) (api.Grid, error) {
-	rows, _ := d.pool.Query(ctx, "insert into grid (name, sha256, bytes, nnodes, ncells) "+
-		"values ($1, $2, $3, $4, $5) on conflict (name) do nothing returning "+gridColumns,
-		g.Name, g.Sha256, g.Bytes, g.Nnodes, g.Ncells)
+	rows, _ := d.pool.Query(ctx, "insert into grid (name, bc_file, sha256, bytes, nnodes, ncells) "+
+		"values ($1, $2, $3, $4, $5, $6) on conflict (name) do nothing returning "+gridColumns,
+		g.Name, g.BcFile, g.Sha256, g.Bytes, g.Nnodes, g.Ncells)
 	return pgx.CollectExactlyOneRow(rows, pgx.RowToStructByName[api.Grid])
 }
 
