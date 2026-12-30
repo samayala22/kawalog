@@ -10,7 +10,6 @@ require (
 	github.com/danielgtaylor/huma/v2 v2.41.0
 	github.com/jackc/pgx/v5 v5.14.1
 	github.com/klauspost/compress v1.21.0
-	github.com/pelletier/go-toml/v2 v2.4.3
 )
 
 require (

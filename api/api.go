@@ -49,7 +49,7 @@ type CaseRow struct {
 	FlowFrom   *int64         `json:"flow_from,omitempty" doc:"case whose flow file is the initial condition"`
 	Commit     string         `json:"commit" pattern:"^[0-9a-f]{40}$" doc:"commit of the solver"`
 	Patched    bool           `json:"patched" doc:"the source differed from the commit: build.patch is among the files"`
-	Input      map[string]any `json:"input,omitempty" required:"true" doc:"entire input.toml"`
+	Input      map[string]any `json:"input,omitempty" required:"true" doc:"all input parameters, defaults included, in the tables of input.toml"`
 	Metrics    map[string]any `json:"metrics,omitempty" doc:"final scalar metrics of the solver"`
 	System     string         `json:"system" minLength:"1" doc:"hardware that ran the solver"`
 	Status     string         `json:"status" enum:"converged,max_iterations,stopped" doc:"how the run ended"`

@@ -23,6 +23,8 @@ import (
 
 const description = `Client of the catalog of grids and cases.
 
+Without a command, kawalog opens a prompt where you type the commands without the word kawalog.
+
 The file ~/.kawalog/config.json gives the address of the server and the token:
 
   {"server": "https://...", "token": "..."}
@@ -57,6 +59,14 @@ type caseCommands struct {
 }
 
 func main() {
+	if len(os.Args) == 1 && isTerminal(os.Stdin) && isTerminal(os.Stdout) {
+		err := shell()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "kawalog: error:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	var c commands
 	k := kong.Parse(&c, kong.Name("kawalog"), kong.Description(description), kong.ConfigureHelp(kong.HelpOptions{Compact: true}))
 	cliSettings = settings{Server: c.Server, Token: c.Token}
@@ -311,7 +321,7 @@ func (c *gridPush) Run() error {
 
 type gridPull struct {
 	Name   string `arg:"" help:"Name of the grid: <family>/<file>."`
-	Output string `short:"o" help:"Folder for <family>/<file>. The default is grids/ of the current git repository."`
+	Output string `short:"o" default:"grids" help:"Folder for <family>/<file>. The default is grids/ in the current folder."`
 	Transfer
 }
 
@@ -322,16 +332,8 @@ The command keeps a file that is already there and is the same. If that file is 
 }
 
 func (c *gridPull) Run() error {
-	folder := c.Output
-	var err error
-	if folder == "" {
-		folder, err = gridsFolder()
-		if err != nil {
-			return err
-		}
-	}
 	var g api.GridDownload
-	err = callAgain("GET", "/grids/"+c.Name, nil, &g)
+	err := callAgain("GET", "/grids/"+c.Name, nil, &g)
 	if err != nil {
 		return err
 	}
@@ -340,7 +342,7 @@ func (c *gridPull) Run() error {
 		if !filepath.IsLocal(filepath.FromSlash(f.Path)) {
 			return fmt.Errorf("the server gave a path outside of the folder: %q", f.Path)
 		}
-		paths[i] = filepath.Join(folder, filepath.FromSlash(f.Path))
+		paths[i] = filepath.Join(c.Output, filepath.FromSlash(f.Path))
 		err = os.MkdirAll(filepath.Dir(paths[i]), 0o755)
 		if err != nil {
 			return err
@@ -366,31 +368,6 @@ func (c *gridPull) Run() error {
 		fmt.Println(path)
 	}
 	return finish(paths)
-}
-
-// gridsFolder finds grids/ of the git repository of the current folder.
-func gridsFolder() (string, error) {
-	folder, err := os.Getwd()
-	if err != nil {
-		return "", err
-	}
-	for {
-		_, err = os.Stat(filepath.Join(folder, ".git"))
-		if err == nil {
-			break
-		}
-		above := filepath.Dir(folder)
-		if above == folder {
-			return "", fmt.Errorf("not in a git repository: use --output <folder>")
-		}
-		folder = above
-	}
-	folder = filepath.Join(folder, "grids")
-	_, err = os.Stat(folder)
-	if err != nil {
-		return "", fmt.Errorf("the current repository has no grids/: use --output <folder>")
-	}
-	return folder, nil
 }
 
 type gridRm struct {

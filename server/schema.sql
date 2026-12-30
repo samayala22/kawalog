@@ -15,7 +15,7 @@ create table cases (
     flow_from    bigint references cases(id),        -- case whose flow file is the initial condition
     commit       text not null check (commit ~ '^[0-9a-f]{40}$'),
     patched      boolean not null,                   -- true: build.patch is among the files
-    input        jsonb not null,                     -- entire input.toml
+    input        jsonb not null,                     -- all input parameters, defaults included
     metrics      jsonb not null default '{}'::jsonb, -- final scalar metrics of the solver
     system       text not null check (system <> ''),
     status       text not null check (status in ('converged', 'max_iterations', 'stopped')),

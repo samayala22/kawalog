@@ -18,8 +18,6 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/pelletier/go-toml/v2"
-
 	"kawalog/api"
 )
 
@@ -39,6 +37,7 @@ type metadata struct {
 	Commit     string         `json:"commit"`      // commit of the executable
 	Patched    bool           `json:"patched"`     // the source differed from it by build.patch
 	System     string         `json:"system"`      // hardware that ran the solver
+	Config     map[string]any `json:"config"`      // all input parameters, defaults included, in the tables of input.toml
 	Metrics    map[string]any `json:"metrics"`     // optional final scalar metrics of the solver
 }
 
@@ -112,7 +111,10 @@ func caseRow(folder string) (api.CaseRow, error) {
 	if m.Patched && !exists(filepath.Join(folder, "build.patch")) {
 		return row, fmt.Errorf("the source was modified, but build.patch is missing")
 	}
-	input, grid, err := readInput(folder)
+	if m.Config == nil {
+		return row, fmt.Errorf("metadata.json has no config: this build of kawa is too old")
+	}
+	grid, err := caseGrid(m.Config)
 	if err != nil {
 		return row, err
 	}
@@ -120,7 +122,7 @@ func caseRow(folder string) (api.CaseRow, error) {
 		Grid:       grid,
 		Commit:     m.Commit,
 		Patched:    m.Patched,
-		Input:      input,
+		Input:      m.Config,
 		Metrics:    m.Metrics,
 		System:     m.System,
 		Status:     m.Status,
@@ -130,23 +132,15 @@ func caseRow(folder string) (api.CaseRow, error) {
 	return row, nil
 }
 
-// readInput reads input.toml and the name of its grid.
-func readInput(folder string) (input map[string]any, grid string, err error) {
-	text, err := os.ReadFile(filepath.Join(folder, "input.toml"))
-	if err != nil {
-		return nil, "", err
-	}
-	err = toml.Unmarshal(text, &input)
-	if err != nil {
-		return nil, "", fmt.Errorf("input.toml: %w", err)
-	}
+// caseGrid gives the name in the catalog of the grid of a case.
+func caseGrid(input map[string]any) (string, error) {
 	project, _ := input["project"].(map[string]any)
 	file, _ := project["grid_file"].(string)
 	file = strings.ReplaceAll(file, `\`, "/")
 	if !strings.Contains(file, "/") {
-		return nil, "", fmt.Errorf("grid_file must be the path of a grid <family>/<file>, not %q", file)
+		return "", fmt.Errorf("grid_file must be the path of a grid <family>/<file>, not %q", file)
 	}
-	return input, path.Base(path.Dir(file)) + "/" + path.Base(file), nil
+	return path.Base(path.Dir(file)) + "/" + path.Base(file), nil
 }
 
 // produced tells whether kawa writes a file of this name, or reads it as its input. When kawa gains a new output file,
@@ -161,35 +155,33 @@ func produced(name, rootname string) bool {
 		(strings.HasPrefix(name, rootname+"_") && strings.HasSuffix(name, ".flow"))
 }
 
-// caseFiles lists the files to push: those of kawa, or all with the folders below.
-func caseFiles(folder string, input map[string]any, all bool) ([]api.File, error) {
+// caseFiles lists the files to push: those of kawa, or all with the folders below. skipped are the other names.
+func caseFiles(folder string, input map[string]any, all bool) (files []api.File, skipped []string, err error) {
 	project, _ := input["project"].(map[string]any)
-	rootname, given := project["rootname"].(string)
-	if !given {
-		rootname = "default" // as in kawa
-	}
-	var files []api.File
+	rootname, _ := project["rootname"].(string)
 	entries, err := listFolder(folder, "", all)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, f := range entries {
 		if f.Path == recordName || f.Path == api.CaseCopy || strings.HasSuffix(f.Path, ".part") {
 			continue
 		}
 		if !all && !produced(f.Path, rootname) {
+			skipped = append(skipped, f.Path)
 			continue
 		}
 		err := api.CheckPath(f.Path)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		files = append(files, f)
 	}
-	return files, nil
+	return files, skipped, nil
 }
 
-// listFolder lists the files of folder/below, and of the folders in it if deep. Links to files count as files.
+// listFolder lists the files of folder/below. If deep, it lists those of the folders in it too; otherwise it gives the
+// names of these folders, with / at the end. Links to files count as files.
 func listFolder(folder, below string, deep bool) ([]api.File, error) {
 	entries, err := os.ReadDir(filepath.Join(folder, below))
 	if err != nil {
@@ -205,6 +197,8 @@ func listFolder(folder, below string, deep bool) ([]api.File, error) {
 					return nil, err
 				}
 				files = append(files, more...)
+			} else {
+				files = append(files, api.File{Path: name + "/"})
 			}
 			continue
 		}
@@ -236,6 +230,8 @@ The grid of the case must be in the catalog. Use "kawalog grid push" to send it.
 
 The folder must have the file metadata.json. Kawa writes this file at the end of a run. If the file is not there, the run did not complete, and you cannot push it.
 
+The command shows the files that it sent, and the names in the folder that it did not send.
+
 If the transfer stops, give the command again with only the folder. It sends only the missing data. Do the same to add new files to the case. You cannot replace a file that is in the catalog.`
 }
 
@@ -249,7 +245,7 @@ func (c *casePush) Run() error {
 	if err != nil {
 		return err
 	}
-	files, err := caseFiles(folder, row.Input, c.All)
+	files, skipped, err := caseFiles(folder, row.Input, c.All)
 	if err != nil {
 		return err
 	}
@@ -295,9 +291,17 @@ func (c *casePush) Run() error {
 	if err != nil {
 		return err
 	}
+	if len(skipped) > 0 {
+		fmt.Fprintf(os.Stderr, "not sent, since they are not files of kawa (--all sends them): %s\n", strings.Join(skipped, ", "))
+	}
 	if c.JSON {
 		r.Input = nil // as in case ls
 		return printJSON(r)
+	}
+	for i, plan := range plans {
+		if len(plan.Missing) > 0 {
+			fmt.Printf("  %-40s %s\n", files[i].Path, size(files[i].Bytes))
+		}
 	}
 	fmt.Printf("case %d: %s, %s in S4\n", r.ID, size(r.Bytes), size(r.StoredBytes))
 	return nil
@@ -469,19 +473,36 @@ func (c *caseLs) Run() error {
 		return printJSON(cases)
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "CASE\tCAMPAIGN\tLABEL\tGRID\tSTATUS\tCOMMIT\tSTARTED\tSIZE\tIN S4\tPUSH")
+	fmt.Fprintln(w, "CASE\tCAMPAIGN\tLABEL\tGRID\tSTATUS\tITER\tWALL\tCX\tCY\tCZ\tCOMMIT\tSTARTED\tSIZE")
+	incomplete := false
 	for _, r := range cases {
-		commit, push := r.Commit[:8], "done"
+		id, commit := strconv.FormatInt(r.ID, 10), r.Commit[:8]
+		if !r.Uploaded {
+			id += "*"
+			incomplete = true
+		}
 		if r.Patched {
 			commit += "+patch"
 		}
-		if !r.Uploaded {
-			push = "incomplete"
-		}
-		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.ID, r.Campaign, r.Label, r.Grid, r.Status, commit,
-			r.StartedAt.Format("2006-01-02 15:04"), size(r.Bytes), size(r.StoredBytes), push)
+		wall := time.Duration(r.WallSeconds) * time.Second
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", id, r.Campaign, r.Label, r.Grid, r.Status,
+			metric(r, "iteration", "%.0f"), wall, metric(r, "cx", "%.5g"), metric(r, "cy", "%.5g"), metric(r, "cz", "%.5g"),
+			commit, r.StartedAt.Format("2006-01-02 15:04"), size(r.Bytes))
 	}
-	return w.Flush()
+	err = w.Flush()
+	if incomplete {
+		fmt.Fprintln(os.Stderr, "* not all files are in the catalog: give the command case push again on the folder of the case")
+	}
+	return err
+}
+
+// metric writes a metric of a case, or - if the solver did not give it.
+func metric(r api.Case, name, format string) string {
+	value, given := r.Metrics[name].(float64)
+	if !given {
+		return "-"
+	}
+	return fmt.Sprintf(format, value)
 }
 
 type caseShow struct {
@@ -529,32 +550,36 @@ type caseUnpushed struct {
 }
 
 func (*caseUnpushed) Help() string {
-	return `The command looks for folders with the file metadata.json. Thus it does not show a case that did not complete.
+	return `The command shows the folders with the file metadata.json that are not completely in the catalog.
+
+It also gives a warning for each folder that has input.toml and history.csv, but not metadata.json. That run has not ended, or it has failed.
 
 Use this command before you delete the folder or the instance.`
 }
 
 // unpushed is a case folder that is not completely in the catalog.
 type unpushed struct {
-	Folder string `json:"folder"`           // case folder
-	Status string `json:"status,omitempty"` // how the run ended
-	Case   int64  `json:"case,omitempty"`   // number of the case, if a push has started
-	Error  string `json:"error,omitempty"`  // why metadata.json cannot be read
+	Folder  string `json:"folder"`            // case folder
+	Status  string `json:"status,omitempty"`  // how the run ended
+	Case    int64  `json:"case,omitempty"`    // number of the case, if a push has started
+	Warning string `json:"warning,omitempty"` // why it cannot be pushed
 }
 
-// findCases returns the case folders below folder, identified by metadata.json. It skips .git and does not look inside
-// a case folder.
+// findCases returns the case folders below folder, identified by metadata.json, and those of runs that have not ended or
+// have failed, identified by input.toml and history.csv. It skips .git and does not look inside a folder with
+// metadata.json.
 func findCases(folder string) ([]string, error) {
 	entries, err := os.ReadDir(folder)
 	if err != nil {
 		return nil, err
 	}
-	for _, e := range entries {
-		if e.Name() == "metadata.json" && !e.IsDir() {
-			return []string{folder}, nil
-		}
+	if exists(filepath.Join(folder, "metadata.json")) {
+		return []string{folder}, nil
 	}
 	var folders []string
+	if exists(filepath.Join(folder, "input.toml")) && exists(filepath.Join(folder, "history.csv")) {
+		folders = append(folders, folder)
+	}
 	for _, e := range entries {
 		if !e.IsDir() || e.Name() == ".git" {
 			continue
@@ -577,8 +602,12 @@ func (c *caseUnpushed) Run() error {
 	for _, folder := range folders {
 		var m metadata
 		err = readJSON(filepath.Join(folder, "metadata.json"), &m)
+		if errors.Is(err, os.ErrNotExist) {
+			found = append(found, unpushed{Folder: folder, Warning: "no metadata.json: the run has not ended, or it has failed"})
+			continue
+		}
 		if err != nil {
-			found = append(found, unpushed{Folder: folder, Error: err.Error()})
+			found = append(found, unpushed{Folder: folder, Warning: err.Error()})
 			continue
 		}
 		rec, err := readRecord(folder)
@@ -594,8 +623,8 @@ func (c *caseUnpushed) Run() error {
 	}
 	for _, u := range found {
 		switch {
-		case u.Error != "":
-			fmt.Printf("%s  unreadable: %s\n", u.Folder, u.Error)
+		case u.Warning != "":
+			fmt.Printf("%s  warning: %s\n", u.Folder, u.Warning)
 		case u.Case != 0:
 			fmt.Printf("%s  %s, push of case %d not finished\n", u.Folder, u.Status, u.Case)
 		default:

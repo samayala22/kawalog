@@ -17,11 +17,16 @@ import (
 	"kawalog/api"
 )
 
-const metadata = `{"status": "converged", "started_at": "2026-12-27T14:02:11Z", "finished_at": "2026-12-27T15:02:11Z",
-"commit": "b83aea9736797233e59556f5396d750db95a6c95", "patched": false, "system": "RTX 4090",
-"metrics": {"iterations": 120, "cx": 0.015}}`
+const oldMetadata = `{"status": "converged", "started_at": "2026-12-27T14:02:11Z", "finished_at": "2026-12-27T15:02:11Z",
+"commit": "b83aea9736797233e59556f5396d750db95a6c95", "patched": false, "system": "RTX 4090"}` // without config and metrics
 
-const flowFile = "[code_run_control]\nflow_file = \"../first/a_000100.flow\"\n"
+const metrics = `, "metrics": {"iteration": 120, "cx": 0.015, "cz": 1.3007372633654847e-07}}`
+
+// metadata has the values of the input and a default that the input does not have.
+func metadata(grid, flowFile string) string {
+	return strings.TrimSuffix(oldMetadata, "}") + `, "config": {"project": {"rootname": "a", "grid_file": "../grids/` + grid + `"},
+"code_run_control": {"flow_file": "` + flowFile + `"}, "solver_parameters": {"gcr_max_projections": 30}}}`
+}
 
 func input(grid string) string {
 	return "[project]\nrootname = \"a\"\ngrid_file = \"../grids/" + grid + "\"\n"
@@ -112,10 +117,11 @@ func TestGrid(t *testing.T) {
 	}
 	c.run("grid", "rm", "grid/x.ugrid", "--yes")
 
-	check(t, os.MkdirAll(filepath.Join(c.folder, ".git"), 0o755)) // pull goes to grids/ of the repository
+	c.fail("expected one of") // no prompt without a terminal
+
 	c.write("grids/"+name, "version https://git-lfs.github.com/spec/v1\n")
 	check(t, os.Remove(filepath.Join(c.folder, "grids", mapbc)))
-	c.run("grid", "pull", name)
+	c.run("grid", "pull", name) // in grids/ of the working folder
 	if c.read("grids/"+name) != content || c.read("grids/"+mapbc) != mapbcContent {
 		t.Fatal("the pulled grid or .mapbc differs")
 	}
@@ -146,7 +152,13 @@ func TestCase(t *testing.T) {
 	const pieces = 7 // of these files
 
 	c.fail("has failed or has not ended", "case", "push", "first", "-c", "case", "-l", "first")
-	c.write("first/metadata.json", metadata)
+	if s := c.run("case", "unpushed", "."); !strings.Contains(s, "first  warning: no metadata.json") {
+		t.Fatal(s)
+	}
+	c.write("first/metadata.json", oldMetadata)
+	c.fail("has no config", "case", "push", "first", "-c", "case", "-l", "first")
+	first := strings.TrimSuffix(metadata(grid, ""), "}") + metrics
+	c.write("first/metadata.json", first)
 	c.fail("push it first", "case", "push", "first", "-c", "case", "-l", "first")
 	c.pushGrid(grid)
 
@@ -159,13 +171,16 @@ func TestCase(t *testing.T) {
 	if s := c.run("case", "unpushed", "."); !strings.Contains(s, "not finished") {
 		t.Fatal(s)
 	}
+	if s := c.run("case", "ls", "-c", "case"); !strings.Contains(s, "* not all files are in the catalog") {
+		t.Fatal(s)
+	}
 	c.proxy.expect(nil)
 	r := output[api.Case](c, "case", "push", "--json", "first")
 	if c.proxy.transfers("PUT") != pieces-1 {
 		t.Fatal(c.proxy.transfers("PUT"), "pieces sent again")
 	}
 	if !r.Uploaded || r.Grid != grid || r.Status != "converged" || r.System != "RTX 4090" || r.WallSeconds != 3600 ||
-		r.Metrics["iterations"] != float64(120) ||
+		r.Metrics["iteration"] != float64(120) ||
 		r.Bytes < 3*api.PieceSize || r.StoredBytes > 2*api.PieceSize+100000 {
 		t.Fatalf("%+v", r)
 	}
@@ -173,6 +188,10 @@ func TestCase(t *testing.T) {
 		t.Fatal(s)
 	}
 	id := fmt.Sprint(r.ID)
+	list := strings.Join(strings.Fields(c.run("case", "ls", "-c", "case")), " ")
+	if !strings.Contains(list, "converged 120 1h0m0s 0.015 - 1.3007e-07 b83aea97 2026-12-27 14:02") || strings.Contains(list, "*") {
+		t.Fatal(list)
+	}
 
 	// Pull
 	c.proxy.expect(nil)
@@ -192,7 +211,13 @@ func TestCase(t *testing.T) {
 
 	// More files, cat (text vs binary/oversized), and a changed one
 	c.write("first/small.bin", "header\x00\x01\x02")
-	c.run("case", "push", "first", "--all")
+	if s := c.run("case", "push", "first"); !strings.Contains(s, "(--all sends them): notes/, small.bin\n") {
+		t.Fatal(s)
+	}
+	s := c.run("case", "push", "first", "--all")
+	if !strings.Contains(s, "  small.bin ") || !strings.Contains(s, "  notes/drag + lift é.md ") || strings.Contains(s, "  history.csv ") {
+		t.Fatal(s)
+	}
 	c.run("case", "pull", id, "--only", "notes/drag + lift é.md")
 	c.same("first", "case_"+id, "notes/drag + lift é.md")
 	if got := c.run("case", "cat", id, "notes/drag + lift é.md"); got != "not from kawa" {
@@ -200,16 +225,16 @@ func TestCase(t *testing.T) {
 	}
 	c.fail("not a text file", "case", "cat", id, "small.bin")
 	c.fail("above --max-size", "case", "cat", id, "a_volume.szplt")
-	c.write("first/metadata.json", strings.Replace(metadata, "4090", "5090", 1))
+	c.write("first/metadata.json", strings.Replace(first, "4090", "5090", 1))
 	c.fail("the local file differs", "case", "push", "first")
 
 	// A case that starts from its flow file (without optional metrics)
-	c.write("second/metadata.json", `{"status": "converged", "started_at": "2026-12-27T14:02:11Z", "finished_at": "2026-12-27T15:02:11Z", "commit": "b83aea9736797233e59556f5396d750db95a6c95", "patched": false, "system": "RTX 4090"}`)
-	c.write("second/input.toml", input(grid)+flowFile)
+	c.write("second/metadata.json", metadata(grid, "../first/a_000100.flow"))
+	c.write("second/input.toml", input(grid))
 	c.fail("give its case with --flow-from", "case", "push", "second", "-c", "case", "-l", "second")
 	second := fmt.Sprint(output[api.Case](c, "case", "push", "second", "-c", "case", "-l", "second", "--flow-from", id, "--json").ID)
 	c.run("case", "edit", second, "-l", "edited")
-	cases := output[[]api.Case](c, "case", "ls", "-c", "case", "--input", `{"code_run_control": {}}`, "--json")
+	cases := output[[]api.Case](c, "case", "ls", "-c", "case", "--input", `{"code_run_control": {"flow_file": "../first/a_000100.flow"}, "solver_parameters": {"gcr_max_projections": 30}}`, "--json")
 	if len(cases) != 1 || cases[0].Label != "edited" || cases[0].System != "RTX 4090" || fmt.Sprint(*cases[0].FlowFrom) != id {
 		t.Fatalf("%+v", cases)
 	}
@@ -232,7 +257,7 @@ func TestFaults(t *testing.T) {
 	t.Parallel()
 	c := newClient(t)
 	c.pushGrid("faults/x.lb8.ugrid")
-	c.write("first/metadata.json", metadata)
+	c.write("first/metadata.json", metadata("faults/x.lb8.ugrid", ""))
 	c.write("first/input.toml", input("faults/x.lb8.ugrid"))
 	c.write("first/history.csv", strings.Repeat("1.0,2.0\n", 1000))
 	c.proxy.expect(map[string][]string{"PUT": {"cut", "503", "lost", "cut", "lost"}, "GET": {"lost", "503", "corrupt", "lost", "corrupt"}})
@@ -334,7 +359,7 @@ func TestBackup(t *testing.T) { // not parallel: the rows must not change
 	}
 	c := newClient(t)
 	c.pushGrid("backup/x.lb8.ugrid")
-	c.write("first/metadata.json", metadata)
+	c.write("first/metadata.json", metadata("backup/x.lb8.ugrid", ""))
 	c.write("first/input.toml", input("backup/x.lb8.ugrid"))
 	id := fmt.Sprint(output[api.Case](c, "case", "push", "first", "-c", "backup", "-l", "saved", "--json").ID)
 
